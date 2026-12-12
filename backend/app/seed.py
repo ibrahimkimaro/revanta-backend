@@ -1,3 +1,4 @@
+import os
 import uuid
 from datetime import date, datetime, timedelta, timezone
 from sqlalchemy import func, select
@@ -289,28 +290,64 @@ async def seed_demo_data(db: AsyncSession) -> None:
     demo_pw = hash_password("rovanta123")
     today = date.today()
 
-    # Always ensure dedicated Platform Super Admin exists
-    admin_id = uuid.UUID("11111111-1111-4111-8111-111111111100")
-    admin_exists = (await db.execute(select(User).where(User.email == "admin@rovanta.tz"))).scalar_one_or_none()
-    if not admin_exists:
-        admin_user = User(
-            id=admin_id,
-            email="admin@rovanta.tz",
-            username="rovanta_admin",
-            full_name="ROVANTA Super Admin",
-            password_hash=demo_pw,
-            phone="+255 754 000 100",
-            account_type="admin",
-            verification_status="VERIFIED",
-            business_name="ROVANTA Governance HQ",
-            city="Dar es Salaam",
-            preferred_language="en",
-            is_admin=True,
+    # Always ensure configurable driver pricing defaults exist (config only, no demo users)
+    pricing_row = (
+        await db.execute(select(PlatformSetting).where(PlatformSetting.key == "driver_pricing"))
+    ).scalar_one_or_none()
+    if not pricing_row:
+        db.add(
+            PlatformSetting(
+                key="driver_pricing",
+                value={
+                    "one_way_base_tzs": 25000,
+                    "return_trip_base_tzs": 45000,
+                    "hourly_rate_tzs": 18000,
+                    "half_day_rate_tzs": 65000,
+                    "full_day_rate_tzs": 110000,
+                    "long_distance_per_km_tzs": 1500,
+                    "per_km_tzs": 1200,
+                    "extra_stop_fee_tzs": 5000,
+                    "waiting_fee_per_15m_tzs": 5000,
+                    "overtime_per_hour_tzs": 20000,
+                    "cancellation_fee_tzs": 10000,
+                    "commission_pct": 12.0,
+                    "cancellation_policy_text": "Free cancellation before driver dispatch; TZS 10,000 dispatch fee once driver is en route.",
+                },
+            )
         )
-        db.add(admin_user)
-        await db.flush()
-        db.add(Profile(user_id=admin_user.id, bio="Platform Administrator & Compliance Officer"))
         await db.commit()
+
+    # Only bootstrap the initial Super Admin when ZERO admin accounts exist in the database
+    admin_count = (
+        await db.execute(select(func.count(User.id)).where(User.is_admin.is_(True)))
+    ).scalar_one() or 0
+    if admin_count == 0:
+        admin_id = uuid.UUID("11111111-1111-4111-8111-111111111100")
+        admin_exists = (await db.execute(select(User).where(User.email == "admin@rovanta.tz"))).scalar_one_or_none()
+        if not admin_exists:
+            admin_user = User(
+                id=admin_id,
+                email="admin@rovanta.tz",
+                username="rovanta_admin",
+                full_name="ROVANTA Super Admin",
+                password_hash=demo_pw,
+                phone="+255 754 000 100",
+                account_type="admin",
+                verification_status="VERIFIED",
+                business_name="ROVANTA Governance HQ",
+                city="Dar es Salaam",
+                preferred_language="en",
+                is_admin=True,
+                staff_role="super_admin",
+            )
+            db.add(admin_user)
+            await db.flush()
+            db.add(Profile(user_id=admin_user.id, bio="Platform Administrator & Compliance Officer"))
+            await db.commit()
+
+    # Do NOT auto-seed demo users/drivers/vehicles unless SEED_DEMO_DATA=true is explicitly enabled
+    if os.getenv("SEED_DEMO_DATA", "false").strip().lower() not in ("1", "true", "yes"):
+        return
 
     await _ensure_driver_seed_data(db, demo_pw, today)
 

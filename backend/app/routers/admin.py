@@ -6,7 +6,7 @@ import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
-from sqlalchemy import case, desc, func, or_, select, text
+from sqlalchemy import case, delete, desc, func, or_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -851,6 +851,55 @@ async def admin_update_user(
         )
 
     return serialized
+
+
+@router.delete("/users/{user_id}")
+async def admin_delete_user(
+    user_id: UUID,
+    db: AsyncSession = Depends(get_db),
+    admin: User = Depends(require_admin),
+):
+    """Permanently delete a user account and cascade all owned records."""
+    user = (await db.execute(select(User).where(User.id == user_id))).scalar_one_or_none()
+    if not user:
+        raise HTTPException(status_code=404, detail="User not found")
+    if user.id == admin.id:
+        raise HTTPException(status_code=400, detail="Cannot delete your own currently signed-in admin account")
+    if user.is_admin:
+        remaining_admins = (
+            await db.execute(select(func.count(User.id)).where(User.is_admin.is_(True)))
+        ).scalar_one() or 0
+        if remaining_admins <= 1:
+            raise HTTPException(status_code=400, detail="Cannot delete the last remaining platform administrator")
+
+    deleted_summary = {
+        "id": str(user.id),
+        "email": user.email,
+        "full_name": user.full_name,
+        "account_type": user.account_type,
+    }
+
+    await db.execute(delete(User).where(User.id == user_id))
+    await record_audit(
+        db,
+        admin,
+        action="USER_DELETED",
+        entity_type="user",
+        entity_id=deleted_summary["id"],
+        summary=f"Permanently deleted user {deleted_summary['full_name']} ({deleted_summary['email']})",
+        meta=deleted_summary,
+    )
+    await db.commit()
+
+    await publish_admin_event(
+        "user_deleted",
+        {
+            "user_id": deleted_summary["id"],
+            "email": deleted_summary["email"],
+            "deleted_by": admin.full_name,
+        },
+    )
+    return {"ok": True, "deleted": deleted_summary}
 
 
 @router.get("/vehicles")
