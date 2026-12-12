@@ -517,3 +517,101 @@ async def validate_ephemeral_ticket(
         _LOCAL_TICKETS.pop(ticket, None)
 
     return data
+
+
+# ==============================================================================
+# 6. TANZANIA NIDA FORMAT VALIDATION, ANTI-FRAUD FINGERPRINT & MALWARE SCANNER
+# ==============================================================================
+
+_NIDA_REGEX = re.compile(r"^(19|20)\d{2}(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])-\d{5}-\d{5}-\d{2}$")
+
+
+def format_tanzania_nida(raw: str) -> str:
+    """Format 20 digits into official Tanzania NIDA structure: YYYYMMDD-XXXXX-XXXXX-XX."""
+    digits = re.sub(r"\D", "", raw or "")
+    if len(digits) == 20:
+        return f"{digits[:8]}-{digits[8:13]}-{digits[13:18]}-{digits[18:20]}"
+    return (raw or "").strip().upper()
+
+
+def validate_tanzania_nida(raw: str) -> tuple[bool, str, str | None]:
+    """
+    Validate official Tanzania NIDA number format: YYYYMMDD-XXXXX-XXXXX-XX
+    (e.g. 20030228-15129-00001-10) including calendar date sanity check.
+    Returns (is_valid, formatted_value, error_message).
+    """
+    formatted = format_tanzania_nida(raw)
+    if not _NIDA_REGEX.match(formatted):
+        return (
+            False,
+            formatted,
+            "Invalid NIDA number format. Expected YYYYMMDD-XXXXX-XXXXX-XX (example: 20030228-15129-00001-10).",
+        )
+    from datetime import date as _date
+
+    y = int(formatted[0:4])
+    m = int(formatted[4:6])
+    d = int(formatted[6:8])
+    try:
+        dob = _date(y, m, d)
+        if dob > _date.today() or y < 1915:
+            return False, formatted, "NIDA birth date prefix is out of valid range."
+    except ValueError:
+        return False, formatted, "NIDA birth date prefix (YYYYMMDD) is not a valid calendar date."
+    return True, formatted, None
+
+
+def hmac_document_fingerprint(doc_type: str, doc_number: str) -> str:
+    """Keyed HMAC-SHA256 fingerprint for anti-fraud duplicate document detection without exposing raw PII."""
+    _, mac_key = _derive_subkeys("rovanta-doc-fingerprint-v1")
+    normalized = re.sub(r"[^A-Z0-9]", "", (doc_number or "").upper())
+    msg = f"{doc_type.strip().lower()}|{normalized}".encode("utf-8")
+    return hmac.new(mac_key, msg, hashlib.sha256).hexdigest()
+
+
+_MALWARE_HEAD_SIGNATURES = (
+    b"MZ",          # Windows PE / EXE / DLL
+    b"\x7fELF",     # Linux ELF executable
+    b"\xca\xfe\xba\xbe",  # Mach-O / Java class
+    b"#!/",         # Shell / script shebang
+    b"<?php",       # PHP script
+)
+_MALWARE_CONTENT_PATTERNS = (
+    b"<script",
+    b"javascript:",
+    b"<?php",
+    b"eval(",
+    b"powershell",
+)
+_PDF_ACTIVE_PATTERNS = (
+    b"/JavaScript",
+    b"/Launch",
+    b"/EmbeddedFile",
+)
+
+
+def scan_upload_for_threats(data: bytes, ext: str) -> tuple[bool, str | None]:
+    """
+    Static malware & polyglot payload scanner for identity document uploads.
+    Rejects executables, embedded scripts, and active-content PDFs.
+    """
+    if not data:
+        return False, "Uploaded file is empty."
+    if len(data) < 512:
+        return False, "Document file is too small or unreadable. Please upload a clear photo."
+    head = data[:64]
+    for sig in _MALWARE_HEAD_SIGNATURES:
+        if head.startswith(sig):
+            return False, "Executable or script files are strictly prohibited."
+
+    sample = data[:131072].lower()  # inspect first 128 KB for embedded scripts
+    for pat in _MALWARE_CONTENT_PATTERNS:
+        if pat in sample:
+            return False, "Suspicious active script payload detected in uploaded file."
+
+    if ext == ".pdf":
+        for pat in _PDF_ACTIVE_PATTERNS:
+            if pat in data:
+                return False, "PDF contains active scripts or embedded payloads and was rejected for security."
+
+    return True, None

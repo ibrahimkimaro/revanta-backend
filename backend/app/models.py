@@ -699,7 +699,7 @@ class DriverIncident(Base):
 
 
 class VerificationDocument(Base):
-    """Extensible per-category verification records (NIDA, Driving Licence, Insurance, LATRA, etc.) with number + image."""
+    """Extensible per-category verification records (NIDA, Driving Licence, Insurance, LATRA, etc.) with encrypted vault, anti-fraud & PDPC retention."""
 
     __tablename__ = "verification_documents"
 
@@ -715,13 +715,26 @@ class VerificationDocument(Base):
     image_path: Mapped[str | None] = mapped_column(String(500))
     image_filename: Mapped[str | None] = mapped_column(String(220))
     image_mime: Mapped[str | None] = mapped_column(String(100))
+    back_image_path: Mapped[str | None] = mapped_column(String(500))
+    back_image_filename: Mapped[str | None] = mapped_column(String(220))
+    back_image_mime: Mapped[str | None] = mapped_column(String(100))
+    doc_fingerprint: Mapped[str | None] = mapped_column(String(64), index=True)
+    image_sha256: Mapped[str | None] = mapped_column(String(64), index=True)
+    duplicate_flag: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    licence_categories: Mapped[list] = mapped_column(JSONB, default=list, nullable=False)
+    verification_checklist: Mapped[dict] = mapped_column(JSONB, default=dict, nullable=False)
     expires_at: Mapped[date | None] = mapped_column(Date)
-    status: Mapped[str] = mapped_column(String(30), default="PENDING_REVIEW", nullable=False)
+    status: Mapped[str] = mapped_column(String(40), default="PENDING_REVIEW", nullable=False)
     admin_note: Mapped[str | None] = mapped_column(Text)
     reviewed_by_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL")
     )
     reviewed_by_name: Mapped[str | None] = mapped_column(String(160))
+    consent_accepted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    retention_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    deletion_requested_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    deletion_request_reason: Mapped[str | None] = mapped_column(Text)
+    files_purged_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     submitted_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
