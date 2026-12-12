@@ -1,12 +1,16 @@
 # ==============================================================================
 # ROVANTA All-in-One Production Backend Dockerfile (Render Compatible)
+# Debian Bookworm base: Elixir 1.17 + Python 3.11 (pre-built binary wheels!)
 # Runs: Nginx (on $PORT) -> FastAPI (:8000) + Elixir Phoenix Realtime Chat (:4000)
 #       + Embedded Redis fallback (if external REDIS_URL is not provided)
 # ==============================================================================
 
-FROM elixir:1.17-alpine AS elixir-builder
+FROM elixir:1.17-slim AS elixir-builder
 
-RUN apk add --no-cache build-base git
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential git ca-certificates && \
+    rm -rf /var/lib/apt/lists/*
+
 WORKDIR /build/realtime-chat
 
 RUN mix local.hex --force && mix local.rebar --force
@@ -17,24 +21,24 @@ COPY realtime-chat/lib lib
 RUN mix compile
 
 # ------------------------------------------------------------------------------
-# Final Unified Runtime Image (Elixir 1.17 + Python 3 + Nginx + Redis)
+# Final Unified Runtime Image (Elixir 1.17 + Python 3.11 + Nginx + Redis)
 # ------------------------------------------------------------------------------
-FROM elixir:1.17-alpine
+FROM elixir:1.17-slim
 
-RUN apk add --no-cache \
+RUN apt-get update && apt-get install -y --no-install-recommends \
     bash \
     curl \
+    ca-certificates \
     nginx \
-    redis \
+    redis-server \
     python3 \
-    py3-pip \
-    python3-dev \
-    build-base \
-    libffi-dev \
-    postgresql-dev \
-    openssl
+    python3-pip \
+    python3-venv \
+    libpq5 \
+    openssl && \
+    rm -rf /var/lib/apt/lists/*
 
-# Create isolated Python virtual environment for FastAPI
+# Create isolated Python 3.11 virtual environment (uses fast pre-built manylinux wheels!)
 RUN python3 -m venv /opt/venv
 ENV PATH="/opt/venv/bin:$PATH" \
     PYTHONDONTWRITEBYTECODE=1 \
@@ -45,7 +49,8 @@ WORKDIR /app
 
 # 1. Install FastAPI backend dependencies & copy source
 COPY backend/requirements.txt /app/backend/requirements.txt
-RUN pip install --no-cache-dir -r /app/backend/requirements.txt
+RUN pip install --no-cache-dir --upgrade pip && \
+    pip install --no-cache-dir -r /app/backend/requirements.txt
 COPY backend/app /app/backend/app
 
 # 2. Copy pre-compiled Elixir Phoenix real-time chat & WebRTC signaling service
