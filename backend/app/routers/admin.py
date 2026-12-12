@@ -225,7 +225,7 @@ async def admin_overview(
     try:
         chat_messages_total = (await db.execute(text("SELECT count(*) FROM chat_messages"))).scalar_one() or 0
     except Exception:
-        pass
+        await db.rollback()
 
     redis_ok = False
     try:

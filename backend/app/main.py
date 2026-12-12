@@ -33,6 +33,70 @@ async def lifespan(_app: FastAPI):
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
         migrations = [
+            'CREATE EXTENSION IF NOT EXISTS "uuid-ossp"',
+            # Ensure Phoenix Realtime Chat & Uploads tables exist on fresh Render / Neon PostgreSQL
+            """
+            CREATE TABLE IF NOT EXISTS chat_groups (
+                id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                slug VARCHAR(64) NOT NULL UNIQUE,
+                name VARCHAR(120) NOT NULL,
+                topic VARCHAR(200) NOT NULL DEFAULT '',
+                avatar_url VARCHAR(300),
+                created_by UUID REFERENCES users(id) ON DELETE SET NULL,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS chat_group_members (
+                group_id UUID NOT NULL REFERENCES chat_groups(id) ON DELETE CASCADE,
+                user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                role VARCHAR(10) NOT NULL DEFAULT 'member',
+                status VARCHAR(10) NOT NULL DEFAULT 'invited',
+                invited_by UUID REFERENCES users(id) ON DELETE SET NULL,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                joined_at TIMESTAMPTZ,
+                PRIMARY KEY (group_id, user_id)
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS chat_messages (
+                id BIGSERIAL PRIMARY KEY,
+                client_id VARCHAR(64) NOT NULL,
+                topic VARCHAR(200) NOT NULL,
+                author_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                author_name VARCHAR(255) NOT NULL,
+                author_username VARCHAR(50) NOT NULL,
+                body TEXT NOT NULL,
+                reply_to JSONB,
+                recipient_id UUID REFERENCES users(id) ON DELETE CASCADE,
+                read_at TIMESTAMPTZ,
+                attachment JSONB,
+                edited_at TIMESTAMPTZ,
+                deleted_at TIMESTAMPTZ,
+                inserted_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                CONSTRAINT uq_chat_messages_author_client UNIQUE (author_id, client_id)
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS chat_clears (
+                user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                topic VARCHAR(200) NOT NULL,
+                up_to BIGINT NOT NULL,
+                cleared_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                PRIMARY KEY (user_id, topic)
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS uploads (
+                id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                name VARCHAR(255) NOT NULL,
+                owner_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                content_type VARCHAR(100) NOT NULL,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )
+            """,
+            "CREATE INDEX IF NOT EXISTS ix_chat_messages_topic_id ON chat_messages(topic, id)",
+            "CREATE INDEX IF NOT EXISTS ix_chat_messages_unread ON chat_messages(recipient_id) WHERE read_at IS NULL",
             "ALTER TABLE users ADD COLUMN IF NOT EXISTS driving_licence_no VARCHAR(64)",
             "ALTER TABLE users ADD COLUMN IF NOT EXISTS kyc_submitted_at TIMESTAMPTZ",
             "ALTER TABLE users ADD COLUMN IF NOT EXISTS kyc_reviewed_at TIMESTAMPTZ",
