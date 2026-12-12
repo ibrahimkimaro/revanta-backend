@@ -305,7 +305,13 @@ Path("/app/private_verifications").mkdir(parents=True, exist_ok=True)
 app.mount("/uploads", StaticFiles(directory="/app/uploads"), name="uploads")
 
 
+@app.get("/")
+async def root_status():
+    return {"status": "ok", "service": "rovanta-api", "health": "/health"}
+
+
 @app.get("/health")
+@app.get("/heathy")
 async def health():
     db_ok = False
     redis_ok = False

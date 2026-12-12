@@ -28,11 +28,11 @@ echo "[rovanta] Starting FastAPI backend on 127.0.0.1:8000..."
 ) &
 FASTAPI_PID=$!
 
-# 5. Start Elixir Phoenix real-time chat & WebRTC signaling on 127.0.0.1:4000
+# 5. Start Elixir Phoenix real-time chat & WebRTC signaling on 127.0.0.1:4000 (loopback only!)
 echo "[rovanta] Starting Elixir Phoenix realtime-chat on 127.0.0.1:4000..."
 (
   cd /app/realtime-chat
-  PORT=4000 exec mix phx.server
+  PORT=4000 PHOENIX_BIND_LOOPBACK=true exec mix phx.server
 ) &
 PHOENIX_PID=$!
 

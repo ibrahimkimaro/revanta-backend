@@ -39,8 +39,10 @@ config :realtime_chat, :secret_key, System.get_env("SECRET_KEY", "dev-only-chang
 config :realtime_chat, :backend_url, System.get_env("BACKEND_URL", "http://backend:8000")
 
 # Bind Phoenix HTTP/WebSocket endpoint to Render's dynamic $PORT (defaults to 4000 locally).
+# Inside the all-in-one Render container, bind to 127.0.0.1 so Render routes public traffic to Nginx ($PORT).
 http_port = String.to_integer(System.get_env("PORT", "4000"))
+bind_ip = if System.get_env("PHOENIX_BIND_LOOPBACK") == "true", do: {127, 0, 0, 1}, else: {0, 0, 0, 0}
 
 config :realtime_chat, RealtimeChatWeb.Endpoint,
-  http: [ip: {0, 0, 0, 0}, port: http_port],
+  http: [ip: bind_ip, port: http_port],
   check_origin: false
