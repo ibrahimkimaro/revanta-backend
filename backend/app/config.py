@@ -31,12 +31,14 @@ class Settings(BaseSettings):
 
     @property
     def async_database_url(self) -> str:
-        """Normalize Render/Heroku postgres:// or postgresql:// URLs for SQLAlchemy asyncpg."""
+        """Normalize Render/Heroku postgres:// or postgresql:// URLs and sslmode for SQLAlchemy asyncpg."""
         url = self.database_url.strip()
         if url.startswith("postgres://"):
-            return "postgresql+asyncpg://" + url[len("postgres://"):]
-        if url.startswith("postgresql://") and "+asyncpg" not in url:
-            return "postgresql+asyncpg://" + url[len("postgresql://"):]
+            url = "postgresql+asyncpg://" + url[len("postgres://"):]
+        elif url.startswith("postgresql://") and "+asyncpg" not in url:
+            url = "postgresql+asyncpg://" + url[len("postgresql://"):]
+        # asyncpg uses 'ssl=require' instead of libpq's 'sslmode=require'
+        url = url.replace("sslmode=require", "ssl=require").replace("sslmode=prefer", "ssl=prefer")
         return url
 
 
