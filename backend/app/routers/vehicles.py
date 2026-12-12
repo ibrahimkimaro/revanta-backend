@@ -1,0 +1,413 @@
+from datetime import date, datetime, timedelta, timezone
+import re
+import secrets
+from uuid import UUID
+
+from fastapi import APIRouter, Depends, HTTPException, Query, status
+from sqlalchemy import func, or_, select
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
+
+from app.auth import get_current_user, get_optional_user
+from app.database import get_db, redis_client
+from app.services.monetization_service import get_user_effective_entitlements
+from app.models import Booking, User, Vehicle, VehicleAddon
+from app.schemas import VehicleCreate, VehicleOut, VehicleUpdate
+
+router = APIRouter(prefix="/api/vehicles", tags=["vehicles"])
+
+OCCUPIED_BOOKING_STATUSES = ("OWNER_APPROVED", "READY_FOR_HANDOVER", "ACTIVE")
+
+
+async def _hydrate_vehicles_with_occupancy(
+    db: AsyncSession,
+    rows: list[Vehicle],
+    viewer: User | None,
+) -> list[VehicleOut]:
+    if not rows:
+        return []
+    today = date.today()
+    vehicle_ids = [v.id for v in rows]
+
+    req_totals: dict = {}
+    req_pending: dict = {}
+    counts_rows = (
+        await db.execute(
+            select(Booking.vehicle_id, Booking.status, func.count(Booking.id))
+            .where(Booking.vehicle_id.in_(vehicle_ids))
+            .group_by(Booking.vehicle_id, Booking.status)
+        )
+    ).all()
+    for vid, st, cnt in counts_rows:
+        req_totals[vid] = req_totals.get(vid, 0) + cnt
+        if st == "REQUESTED":
+            req_pending[vid] = req_pending.get(vid, 0) + cnt
+
+    occ_rows = (
+        await db.execute(
+            select(Booking)
+            .options(selectinload(Booking.renter))
+            .where(
+                Booking.vehicle_id.in_(vehicle_ids),
+                Booking.status.in_(OCCUPIED_BOOKING_STATUSES),
+                Booking.end_date >= today,
+            )
+            .order_by(Booking.start_date.asc())
+        )
+    ).scalars().all()
+
+    by_vehicle: dict = {}
+    for b in occ_rows:
+        by_vehicle.setdefault(b.vehicle_id, []).append(b)
+
+    out: list[VehicleOut] = []
+    for v in rows:
+        item = VehicleOut.model_validate(v)
+        item.requests_count = req_totals.get(v.id, 0)
+        item.pending_requests_count = req_pending.get(v.id, 0)
+
+        v_bookings = by_vehicle.get(v.id, [])
+        ranges: list[dict] = []
+        active_b: Booking | None = None
+        for b in v_bookings:
+            eff_end = b.end_date
+            if b.current_return_deadline and b.current_return_deadline.date() > eff_end:
+                eff_end = b.current_return_deadline.date()
+            ranges.append(
+                {
+                    "start_date": b.start_date.isoformat(),
+                    "end_date": eff_end.isoformat(),
+                    "status": b.status,
+                }
+            )
+            if b.status == "ACTIVE":
+                active_b = b
+            elif active_b is None and b.start_date <= today <= eff_end:
+                active_b = b
+
+        item.booked_ranges = ranges
+
+        if active_b is not None:
+            eff_end = active_b.end_date
+            if active_b.current_return_deadline and active_b.current_return_deadline.date() > eff_end:
+                eff_end = active_b.current_return_deadline.date()
+            item.is_currently_rented = True
+            item.current_rental_end_date = eff_end
+            item.remaining_rental_days = max(0, (eff_end - today).days)
+
+            # Compute earliest free date for advance / early booking
+            next_free = eff_end + timedelta(days=1)
+            changed = True
+            while changed:
+                changed = False
+                for r in ranges:
+                    r_start = date.fromisoformat(r["start_date"])
+                    r_end = date.fromisoformat(r["end_date"])
+                    if r_start <= next_free <= r_end:
+                        next_free = r_end + timedelta(days=1)
+                        changed = True
+            item.next_available_date = next_free
+
+            # Strictly expose active renter info ONLY to the vehicle's owner or admin!
+            if viewer and (viewer.id == v.owner_id or viewer.is_admin):
+                item.active_booking_id = active_b.id
+                item.active_booking_ref = active_b.booking_ref
+                if active_b.renter:
+                    item.active_renter_name = active_b.renter.full_name
+                    item.active_renter_phone = active_b.renter.phone
+                    item.active_renter_avatar = active_b.renter.avatar_url
+        else:
+            item.is_currently_rented = False
+            item.current_rental_end_date = None
+            item.remaining_rental_days = None
+            item.next_available_date = today
+
+        out.append(item)
+    return out
+
+
+def _apply_compliance_lock(v: Vehicle) -> Vehicle:
+    today = date.today()
+    if v.insurance_expires_at and v.insurance_expires_at < today:
+        v.is_available = False
+        v.auto_locked_reason = "Motor insurance expired"
+    elif v.latra_expires_at and v.latra_expires_at < today:
+        v.is_available = False
+        v.auto_locked_reason = "LATRA rental licence expired"
+    return v
+
+
+def _slugify(title: str, city: str) -> str:
+    raw = f"{title}-{city}".lower()
+    clean = re.sub(r"[^a-z0-9]+", "-", raw).strip("-")[:80]
+    return f"{clean}-{secrets.token_hex(3)}"
+
+
+@router.get("", response_model=list[VehicleOut])
+async def list_vehicles(
+    q: str | None = Query(default=None),
+    city: str | None = Query(default=None),
+    category: str | None = Query(default=None),
+    rental_mode: str | None = Query(default=None),
+    operating_zone: str | None = Query(default=None),
+    cross_border: bool | None = Query(default=None),
+    max_price_tzs: int | None = Query(default=None),
+    mine: bool = Query(default=False),
+    db: AsyncSession = Depends(get_db),
+    current_user: User | None = Depends(get_optional_user),
+):
+    stmt = (
+        select(Vehicle)
+        .options(selectinload(Vehicle.owner), selectinload(Vehicle.addons))
+        .order_by(Vehicle.rating_avg.desc(), Vehicle.created_at.desc())
+    )
+
+    if mine:
+        if not current_user:
+            raise HTTPException(status_code=401, detail="Login required to view your fleet")
+        stmt = stmt.where(Vehicle.owner_id == current_user.id)
+    else:
+        stmt = stmt.where(Vehicle.is_available.is_(True))
+
+    if city and city != "All":
+        stmt = stmt.where(Vehicle.city.ilike(f"%{city}%"))
+    if category and category != "All":
+        stmt = stmt.where(Vehicle.category.ilike(f"%{category}%"))
+    if operating_zone and operating_zone != "All":
+        stmt = stmt.where(Vehicle.operating_zone.ilike(f"%{operating_zone}%"))
+    if rental_mode and rental_mode != "all":
+        stmt = stmt.where(or_(Vehicle.rental_mode == rental_mode, Vehicle.rental_mode == "both"))
+    if cross_border is True:
+        stmt = stmt.where(Vehicle.cross_border_allowed.is_(True))
+    if max_price_tzs:
+        stmt = stmt.where(Vehicle.daily_rate_tzs <= max_price_tzs)
+    if q:
+        pattern = f"%{q.strip()}%"
+        stmt = stmt.where(
+            or_(
+                Vehicle.title.ilike(pattern),
+                Vehicle.make.ilike(pattern),
+                Vehicle.model.ilike(pattern),
+                Vehicle.city.ilike(pattern),
+                Vehicle.category.ilike(pattern),
+            )
+        )
+
+    rows = (await db.execute(stmt)).scalars().all()
+    visible_rows: list[Vehicle] = []
+    for v in rows:
+        _apply_compliance_lock(v)
+        if mine or v.is_available:
+            visible_rows.append(v)
+    return await _hydrate_vehicles_with_occupancy(db, visible_rows, current_user)
+
+
+@router.get("/{slug}", response_model=VehicleOut)
+async def get_vehicle_by_slug(
+    slug: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: User | None = Depends(get_optional_user),
+):
+    stmt = (
+        select(Vehicle)
+        .options(selectinload(Vehicle.owner), selectinload(Vehicle.addons))
+        .where(Vehicle.slug == slug)
+    )
+    vehicle = (await db.execute(stmt)).scalar_one_or_none()
+    if not vehicle:
+        raise HTTPException(status_code=404, detail="Vehicle not found")
+
+    vehicle.views_count = (vehicle.views_count or 0) + 1
+    _apply_compliance_lock(vehicle)
+    await db.commit()
+    try:
+        await redis_client.incr(f"rovanta:views:{vehicle.slug}")
+    except Exception:
+        pass
+    hydrated = await _hydrate_vehicles_with_occupancy(db, [vehicle], current_user)
+    return hydrated[0]
+
+
+@router.post("", response_model=VehicleOut, status_code=status.HTTP_201_CREATED)
+async def create_vehicle(
+    payload: VehicleCreate,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    # Enforce 24-hour unverified owner onboarding window
+    if (
+        not current_user.is_admin
+        and current_user.owner_verification_status == "UNVERIFIED"
+        and current_user.verification_status != "VERIFIED"
+        and current_user.owner_onboarding_deadline
+        and datetime.now(timezone.utc) > current_user.owner_onboarding_deadline
+    ):
+        raise HTTPException(
+            status_code=403,
+            detail="Your 24-hour unverified owner onboarding window has expired. Submit your NIDA/TIN verification documents in Settings to publish vehicles.",
+        )
+
+    # Enforce live SaaS subscription vehicle quota (Admin exempt; never bypasses KYC/compliance)
+    if not current_user.is_admin:
+        from sqlalchemy import func as sa_func
+        ent = await get_user_effective_entitlements(db, current_user, "owner")
+        max_allowed = int(ent.get("max_vehicles", 2))
+        current_count = (
+            await db.execute(select(sa_func.count(Vehicle.id)).where(Vehicle.owner_id == current_user.id))
+        ).scalar_one() or 0
+        if current_count >= max_allowed:
+            raise HTTPException(
+                status_code=403,
+                detail=(
+                    f"PLAN_LIMIT_REACHED: Your current plan ({ent['plan_name']}) allows up to {max_allowed} vehicle(s). "
+                    "Upgrade your subscription in Owner Console -> Plans & Commission Debt to list more vehicles."
+                ),
+            )
+
+    vehicle = Vehicle(
+        slug=_slugify(payload.title, payload.city),
+        owner_id=current_user.id,
+        title=payload.title.strip(),
+        make=payload.make.strip(),
+        model=payload.model.strip(),
+        year=payload.year,
+        plate_number=payload.plate_number.strip().upper(),
+        category=payload.category,
+        transmission=payload.transmission,
+        fuel_type=payload.fuel_type,
+        seats=payload.seats,
+        city=payload.city,
+        operating_zone=payload.operating_zone,
+        cross_border_allowed=payload.cross_border_allowed,
+        rental_mode=payload.rental_mode,
+        daily_rate_tzs=payload.daily_rate_tzs,
+        weekly_rate_tzs=payload.weekly_rate_tzs or int(payload.daily_rate_tzs * 6.3),
+        monthly_rate_tzs=payload.monthly_rate_tzs or int(payload.daily_rate_tzs * 22),
+        deposit_tzs=payload.deposit_tzs,
+        one_way_fee_tzs=payload.one_way_fee_tzs,
+        chauffeur_daily_tzs=payload.chauffeur_daily_tzs,
+        image_url=payload.image_url or "/images/car-prado.jpg",
+        gallery_urls=payload.gallery_urls or [payload.image_url or "/images/car-prado.jpg"],
+        features=payload.features,
+        description_en=payload.description_en.strip(),
+        description_sw=payload.description_sw.strip() or payload.description_en.strip(),
+        insurance_type=payload.insurance_type,
+        insurance_expires_at=payload.insurance_expires_at,
+        latra_expires_at=payload.latra_expires_at,
+        roadworthiness_expires_at=payload.roadworthiness_expires_at,
+        odometer_km=payload.odometer_km,
+        next_service_km=payload.next_service_km,
+        default_agreement_terms=payload.default_agreement_terms.strip() if payload.default_agreement_terms else None,
+        default_fuel_policy=payload.default_fuel_policy,
+        default_late_fee_tzs=payload.default_late_fee_tzs,
+        mileage_limit_km_per_day=payload.mileage_limit_km_per_day,
+        cancellation_policy=payload.cancellation_policy,
+        is_verified=(
+            current_user.owner_verification_status == "VERIFIED"
+            or current_user.verification_status == "VERIFIED"
+        ),
+        is_available=True,
+    )
+    _apply_compliance_lock(vehicle)
+    db.add(vehicle)
+    await db.flush()
+
+    for addon in payload.addons:
+        db.add(
+            VehicleAddon(
+                vehicle_id=vehicle.id,
+                name_en=addon.name_en,
+                name_sw=addon.name_sw,
+                price_tzs=addon.price_tzs,
+                pricing_type=addon.pricing_type,
+            )
+        )
+
+    await db.commit()
+
+    refreshed = (
+        await db.execute(
+            select(Vehicle)
+            .options(selectinload(Vehicle.owner), selectinload(Vehicle.addons))
+            .where(Vehicle.id == vehicle.id)
+        )
+    ).scalar_one()
+    return VehicleOut.model_validate(refreshed)
+
+
+@router.patch("/{vehicle_id}/availability")
+async def toggle_availability(
+    vehicle_id: UUID,
+    is_available: bool,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    vehicle = (await db.execute(select(Vehicle).where(Vehicle.id == vehicle_id))).scalar_one_or_none()
+    if not vehicle or vehicle.owner_id != current_user.id:
+        raise HTTPException(status_code=404, detail="Vehicle not found or unauthorized")
+
+    vehicle.is_available = is_available
+    if is_available:
+        vehicle.auto_locked_reason = None
+        _apply_compliance_lock(vehicle)
+    await db.commit()
+    return {"id": str(vehicle.id), "is_available": vehicle.is_available, "auto_locked_reason": vehicle.auto_locked_reason}
+
+
+@router.patch("/{vehicle_id}", response_model=VehicleOut)
+async def update_vehicle(
+    vehicle_id: UUID,
+    payload: VehicleUpdate,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    stmt = (
+        select(Vehicle)
+        .options(selectinload(Vehicle.owner), selectinload(Vehicle.addons))
+        .where(Vehicle.id == vehicle_id)
+    )
+    vehicle = (await db.execute(stmt)).scalar_one_or_none()
+    if not vehicle or vehicle.owner_id != current_user.id:
+        raise HTTPException(status_code=404, detail="Vehicle not found or unauthorized")
+
+    data = payload.model_dump(exclude_unset=True)
+    addons_payload = data.pop("addons", None)
+    for k, val in data.items():
+        if k == "plate_number" and isinstance(val, str):
+            val = val.strip().upper()
+        elif isinstance(val, str):
+            val = val.strip()
+        setattr(vehicle, k, val)
+
+    if addons_payload is not None:
+        vehicle.addons.clear()
+        for addon in addons_payload:
+            vehicle.addons.append(
+                VehicleAddon(
+                    vehicle_id=vehicle.id,
+                    name_en=addon["name_en"],
+                    name_sw=addon["name_sw"],
+                    price_tzs=addon["price_tzs"],
+                    pricing_type=addon["pricing_type"],
+                )
+            )
+
+    vehicle.auto_locked_reason = None
+    _apply_compliance_lock(vehicle)
+    await db.commit()
+    refreshed = (await db.execute(stmt)).scalar_one()
+    return VehicleOut.model_validate(refreshed)
+
+
+@router.delete("/{vehicle_id}")
+async def delete_vehicle(
+    vehicle_id: UUID,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    vehicle = (await db.execute(select(Vehicle).where(Vehicle.id == vehicle_id))).scalar_one_or_none()
+    if not vehicle or vehicle.owner_id != current_user.id:
+        raise HTTPException(status_code=404, detail="Vehicle not found or unauthorized")
+    await db.delete(vehicle)
+    await db.commit()
+    return {"status": "deleted", "id": str(vehicle_id)}

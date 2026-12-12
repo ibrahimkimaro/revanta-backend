@@ -1,0 +1,13 @@
+﻿.env
+.env.*
+!.env.example
+__pycache__/
+*.py[cod]
+.venv/
+uploads/
+private_evidence/
+private_driver_docs/
+private_verifications/
+realtime-chat/_build/
+realtime-chat/deps/
+.DS_Store

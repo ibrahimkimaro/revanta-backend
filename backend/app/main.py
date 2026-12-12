@@ -1,0 +1,327 @@
+from pathlib import Path
+from contextlib import asynccontextmanager
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.staticfiles import StaticFiles
+from sqlalchemy import text
+
+from app.config import settings
+from app.database import AsyncSessionLocal, Base, engine, redis_client
+from app.middleware.security_middleware import SecurityDefenseMiddleware
+from app.routers import (
+    admin,
+    auth,
+    bookings,
+    chat,
+    driver_bookings,
+    drivers,
+    governance,
+    monetization,
+    notifications,
+    payments,
+    support,
+    uploads,
+    vehicles,
+    verifications,
+)
+from app.seed import seed_demo_data
+from app.services.monetization_service import ensure_default_monetization_data
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+        migrations = [
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS driving_licence_no VARCHAR(64)",
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS kyc_submitted_at TIMESTAMPTZ",
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS kyc_reviewed_at TIMESTAMPTZ",
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS kyc_review_note TEXT",
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS staff_role VARCHAR(40) NOT NULL DEFAULT 'user'",
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS custom_permissions JSONB NOT NULL DEFAULT '[]'::jsonb",
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS assigned_support_agent_id UUID",
+            "UPDATE users SET staff_role = 'super_admin' WHERE is_admin = TRUE AND staff_role = 'user'",
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS avatar_url VARCHAR(500)",
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS emergency_contact_name VARCHAR(140)",
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS emergency_contact_phone VARCHAR(32)",
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS date_of_birth DATE",
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS residential_address VARCHAR(255)",
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS preferences JSONB NOT NULL DEFAULT '{}'::jsonb",
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS enabled_roles JSONB NOT NULL DEFAULT '[]'::jsonb",
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS owner_verification_status VARCHAR(30) NOT NULL DEFAULT 'UNVERIFIED'",
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS owner_onboarding_deadline TIMESTAMPTZ",
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS driver_onboarding_deadline TIMESTAMPTZ",
+            "UPDATE users SET enabled_roles = jsonb_build_array(account_type) WHERE (enabled_roles IS NULL OR enabled_roles = '[]'::jsonb) AND account_type IN ('individual', 'business', 'driver', 'admin')",
+            "UPDATE users SET owner_verification_status = 'VERIFIED' WHERE account_type = 'business' AND verification_status = 'VERIFIED' AND owner_verification_status = 'UNVERIFIED'",
+            "ALTER TABLE vehicles ADD COLUMN IF NOT EXISTS odometer_km INT NOT NULL DEFAULT 0",
+            "ALTER TABLE vehicles ADD COLUMN IF NOT EXISTS next_service_km INT NOT NULL DEFAULT 5000",
+            "ALTER TABLE vehicles ADD COLUMN IF NOT EXISTS default_agreement_terms TEXT",
+            "ALTER TABLE vehicles ADD COLUMN IF NOT EXISTS default_fuel_policy VARCHAR(80) NOT NULL DEFAULT 'Return same fuel level'",
+            "ALTER TABLE vehicles ADD COLUMN IF NOT EXISTS default_late_fee_tzs BIGINT NOT NULL DEFAULT 50000",
+            "ALTER TABLE vehicles ADD COLUMN IF NOT EXISTS mileage_limit_km_per_day INT NOT NULL DEFAULT 250",
+            "ALTER TABLE vehicles ADD COLUMN IF NOT EXISTS cancellation_policy VARCHAR(160) NOT NULL DEFAULT 'Free cancellation up to 24 hours before pickup'",
+            "ALTER TABLE notifications ADD COLUMN IF NOT EXISTS title VARCHAR(200)",
+            "ALTER TABLE notifications ADD COLUMN IF NOT EXISTS body TEXT",
+            "ALTER TABLE notifications ADD COLUMN IF NOT EXISTS booking_id UUID",
+            "ALTER TABLE notifications ADD COLUMN IF NOT EXISTS is_read BOOLEAN NOT NULL DEFAULT FALSE",
+            "ALTER TABLE bookings ADD COLUMN IF NOT EXISTS owner_signed_at TIMESTAMPTZ",
+            "ALTER TABLE bookings ADD COLUMN IF NOT EXISTS renter_signed_at TIMESTAMPTZ",
+            "ALTER TABLE bookings ADD COLUMN IF NOT EXISTS owner_signature_method VARCHAR(40)",
+            "ALTER TABLE bookings ADD COLUMN IF NOT EXISTS renter_signature_method VARCHAR(40)",
+            "ALTER TABLE bookings ADD COLUMN IF NOT EXISTS owner_signature_data TEXT",
+            "ALTER TABLE bookings ADD COLUMN IF NOT EXISTS renter_signature_data TEXT",
+            "ALTER TABLE bookings ADD COLUMN IF NOT EXISTS signing_otp_code VARCHAR(6)",
+            "ALTER TABLE bookings ADD COLUMN IF NOT EXISTS signing_otp_expires_at TIMESTAMPTZ",
+            "ALTER TABLE bookings ADD COLUMN IF NOT EXISTS agreement_hash VARCHAR(64)",
+            "ALTER TABLE bookings ADD COLUMN IF NOT EXISTS custom_agreement_text TEXT",
+            "ALTER TABLE bookings ADD COLUMN IF NOT EXISTS invoice_items JSONB NOT NULL DEFAULT '[]'::jsonb",
+            "ALTER TABLE bookings ADD COLUMN IF NOT EXISTS late_fee_per_day_tzs BIGINT NOT NULL DEFAULT 50000",
+            "ALTER TABLE bookings ADD COLUMN IF NOT EXISTS fuel_policy VARCHAR(80) NOT NULL DEFAULT 'Return same fuel level'",
+            "ALTER TABLE bookings ADD COLUMN IF NOT EXISTS deposit_status VARCHAR(30) NOT NULL DEFAULT 'HELD'",
+            "ALTER TABLE bookings ADD COLUMN IF NOT EXISTS deposit_deducted_tzs BIGINT NOT NULL DEFAULT 0",
+            "ALTER TABLE bookings ADD COLUMN IF NOT EXISTS dispute_reason TEXT",
+            "ALTER TABLE bookings ADD COLUMN IF NOT EXISTS dispute_resolution TEXT",
+            "ALTER TABLE bookings ADD COLUMN IF NOT EXISTS handover_inspection JSONB",
+            "ALTER TABLE bookings ADD COLUMN IF NOT EXISTS return_inspection JSONB",
+            "ALTER TABLE bookings ADD COLUMN IF NOT EXISTS fines JSONB NOT NULL DEFAULT '[]'::jsonb",
+            "ALTER TABLE bookings ADD COLUMN IF NOT EXISTS co_driver_name VARCHAR(120)",
+            "ALTER TABLE bookings ADD COLUMN IF NOT EXISTS co_driver_licence VARCHAR(64)",
+            "ALTER TABLE bookings ADD COLUMN IF NOT EXISTS paid_at TIMESTAMPTZ",
+            "ALTER TABLE bookings ADD COLUMN IF NOT EXISTS payment_status VARCHAR(40) NOT NULL DEFAULT 'UNPAID'",
+            "ALTER TABLE bookings ADD COLUMN IF NOT EXISTS receipt_number VARCHAR(40)",
+            "ALTER TABLE bookings ALTER COLUMN receipt_number TYPE VARCHAR(40)",
+            "ALTER TABLE bookings ADD COLUMN IF NOT EXISTS transaction_ref VARCHAR(80)",
+            "ALTER TABLE bookings ALTER COLUMN transaction_ref TYPE VARCHAR(80)",
+            "ALTER TABLE bookings ADD COLUMN IF NOT EXISTS voucher_no VARCHAR(40)",
+            "ALTER TABLE bookings ADD COLUMN IF NOT EXISTS activated_at TIMESTAMPTZ",
+            "ALTER TABLE bookings ADD COLUMN IF NOT EXISTS original_return_deadline TIMESTAMPTZ",
+            "ALTER TABLE bookings ADD COLUMN IF NOT EXISTS current_return_deadline TIMESTAMPTZ",
+            "ALTER TABLE bookings ADD COLUMN IF NOT EXISTS extension_history JSONB NOT NULL DEFAULT '[]'::jsonb",
+            "ALTER TABLE bookings ADD COLUMN IF NOT EXISTS renter_terms_accepted_at TIMESTAMPTZ",
+            "ALTER TABLE bookings ADD COLUMN IF NOT EXISTS handover_confirmed_at TIMESTAMPTZ",
+            "ALTER TABLE bookings ADD COLUMN IF NOT EXISTS rating INT",
+            "ALTER TABLE bookings ADD COLUMN IF NOT EXISTS review_text TEXT",
+            "CREATE INDEX IF NOT EXISTS ix_booking_payments_owner_status ON booking_payments(owner_id, payment_status)",
+            "CREATE INDEX IF NOT EXISTS ix_booking_payments_renter ON booking_payments(renter_id)",
+            "CREATE INDEX IF NOT EXISTS ix_payment_submissions_payment ON payment_submissions(payment_id, created_at DESC)",
+            "CREATE UNIQUE INDEX IF NOT EXISTS uq_payment_submissions_provider_ref ON payment_submissions(mobile_money_provider, transaction_reference) WHERE transaction_reference IS NOT NULL AND status <> 'REJECTED'",
+            "CREATE INDEX IF NOT EXISTS ix_payment_adjustments_payment ON payment_adjustments(payment_id)",
+            "CREATE INDEX IF NOT EXISTS ix_digital_receipts_token ON digital_receipts(verification_token)",
+            "CREATE INDEX IF NOT EXISTS ix_customer_vehicles_user ON customer_vehicles(owner_user_id)",
+            "CREATE INDEX IF NOT EXISTS ix_driver_profiles_status_avail ON driver_profiles(application_status, is_available)",
+            "CREATE INDEX IF NOT EXISTS ix_driver_bookings_customer ON driver_bookings(customer_id, created_at DESC)",
+            "CREATE INDEX IF NOT EXISTS ix_driver_bookings_driver ON driver_bookings(driver_id, status)",
+            "CREATE INDEX IF NOT EXISTS ix_driver_location_points_booking ON driver_location_points(booking_id, recorded_at DESC)",
+            "CREATE INDEX IF NOT EXISTS ix_driver_incidents_booking ON driver_incidents(booking_id, status)",
+            "CREATE INDEX IF NOT EXISTS ix_verification_docs_type_status ON verification_documents(doc_type, status)",
+            "CREATE INDEX IF NOT EXISTS ix_verification_docs_user_type ON verification_documents(user_id, doc_type)",
+            "CREATE INDEX IF NOT EXISTS ix_site_visits_created ON site_visits(created_at DESC)",
+            "CREATE INDEX IF NOT EXISTS ix_site_visits_hash ON site_visits(visitor_hash)",
+            "CREATE INDEX IF NOT EXISTS ix_security_events_created ON security_events(created_at DESC)",
+            "CREATE INDEX IF NOT EXISTS ix_security_events_type ON security_events(event_type, severity)",
+            "CREATE INDEX IF NOT EXISTS ix_user_consents_user_doc ON user_consents(user_id, document_slug)",
+            "CREATE INDEX IF NOT EXISTS ix_support_tickets_status ON support_tickets(status, assigned_agent_id)",
+            # Backfill existing user NIDA numbers into verification_documents if not already present
+            """
+            INSERT INTO verification_documents (
+                id, user_id, doc_type, document_number, status, submitted_at, created_at, updated_at
+            )
+            SELECT
+                gen_random_uuid(),
+                u.id,
+                'nida',
+                u.nida_or_passport,
+                CASE WHEN u.verification_status IN ('VERIFIED', 'PENDING_REVIEW', 'REJECTED', 'EXPIRED')
+                     THEN u.verification_status ELSE 'PENDING_REVIEW' END,
+                COALESCE(u.kyc_submitted_at, u.created_at, NOW()),
+                COALESCE(u.created_at, NOW()),
+                NOW()
+            FROM users u
+            WHERE NULLIF(TRIM(u.nida_or_passport), '') IS NOT NULL
+              AND NOT EXISTS (
+                  SELECT 1 FROM verification_documents d
+                  WHERE d.user_id = u.id AND d.doc_type = 'nida'
+              )
+            """,
+            # Backfill existing user Driving Licence numbers into verification_documents
+            """
+            INSERT INTO verification_documents (
+                id, user_id, doc_type, document_number, status, submitted_at, created_at, updated_at
+            )
+            SELECT
+                gen_random_uuid(),
+                u.id,
+                'driving_licence',
+                u.driving_licence_no,
+                CASE WHEN u.verification_status IN ('VERIFIED', 'PENDING_REVIEW', 'REJECTED', 'EXPIRED')
+                     THEN u.verification_status ELSE 'PENDING_REVIEW' END,
+                COALESCE(u.kyc_submitted_at, u.created_at, NOW()),
+                COALESCE(u.created_at, NOW()),
+                NOW()
+            FROM users u
+            WHERE NULLIF(TRIM(u.driving_licence_no), '') IS NOT NULL
+              AND NOT EXISTS (
+                  SELECT 1 FROM verification_documents d
+                  WHERE d.user_id = u.id AND d.doc_type = 'driving_licence'
+              )
+            """,
+            # Backfill existing vehicle Insurance & LATRA dates into verification_documents for admin management
+            """
+            INSERT INTO verification_documents (
+                id, user_id, vehicle_id, doc_type, document_number, expires_at, status, submitted_at, created_at, updated_at
+            )
+            SELECT
+                gen_random_uuid(),
+                v.owner_id,
+                v.id,
+                'insurance',
+                'INS-' || REPLACE(UPPER(v.plate_number), ' ', ''),
+                v.insurance_expires_at,
+                CASE WHEN v.is_verified THEN 'VERIFIED' ELSE 'PENDING_REVIEW' END,
+                COALESCE(v.created_at, NOW()),
+                COALESCE(v.created_at, NOW()),
+                NOW()
+            FROM vehicles v
+            WHERE v.insurance_expires_at IS NOT NULL
+              AND NOT EXISTS (
+                  SELECT 1 FROM verification_documents d
+                  WHERE d.vehicle_id = v.id AND d.doc_type = 'insurance'
+              )
+            """,
+            """
+            INSERT INTO verification_documents (
+                id, user_id, vehicle_id, doc_type, document_number, expires_at, status, submitted_at, created_at, updated_at
+            )
+            SELECT
+                gen_random_uuid(),
+                v.owner_id,
+                v.id,
+                'latra',
+                'LATRA-' || REPLACE(UPPER(v.plate_number), ' ', ''),
+                v.latra_expires_at,
+                CASE WHEN v.is_verified THEN 'VERIFIED' ELSE 'PENDING_REVIEW' END,
+                COALESCE(v.created_at, NOW()),
+                COALESCE(v.created_at, NOW()),
+                NOW()
+            FROM vehicles v
+            WHERE v.latra_expires_at IS NOT NULL
+              AND NOT EXISTS (
+                  SELECT 1 FROM verification_documents d
+                  WHERE d.vehicle_id = v.id AND d.doc_type = 'latra'
+              )
+            """,
+            # Seed registered payment profiles for existing verified business owners missing one
+            """
+            INSERT INTO owner_payment_profiles (
+                id, owner_id, account_holder_name, mobile_money_provider,
+                mobile_money_number, default_payment_method, verification_status
+            )
+            SELECT
+                gen_random_uuid(),
+                u.id,
+                COALESCE(NULLIF(u.business_name, ''), u.full_name),
+                CASE WHEN u.city = 'Arusha' THEN 'Airtel Money' ELSE 'M-Pesa' END,
+                COALESCE(NULLIF(u.phone, ''), '+255754201880'),
+                'MOBILE_MONEY',
+                CASE WHEN u.verification_status = 'VERIFIED' THEN 'VERIFIED' ELSE 'PENDING_REVIEW' END
+            FROM users u
+            WHERE u.account_type = 'business'
+              AND NOT EXISTS (SELECT 1 FROM owner_payment_profiles p WHERE p.owner_id = u.id)
+            """,
+        ]
+        for sql in migrations:
+            await conn.execute(text(sql))
+        # Backfill notification for any existing pending REQUESTED bookings without one
+        await conn.execute(
+            text(
+                """
+                INSERT INTO notifications (id, user_id, kind, title, body, link, booking_id, is_read)
+                SELECT
+                    gen_random_uuid(),
+                    b.owner_id,
+                    'booking_request',
+                    'New Car Request · ' || b.booking_ref,
+                    u.full_name || ' requested ' || v.title || ' (' || v.plate_number || ') from ' || b.start_date || ' to ' || b.end_date || '.',
+                    '/owner?tab=bookings',
+                    b.id,
+                    FALSE
+                FROM bookings b
+                JOIN users u ON u.id = b.renter_id
+                JOIN vehicles v ON v.id = b.vehicle_id
+                WHERE b.status = 'REQUESTED'
+                  AND NOT EXISTS (
+                      SELECT 1 FROM notifications n WHERE n.booking_id = b.id AND n.user_id = b.owner_id
+                  )
+                """
+            )
+        )
+    async with AsyncSessionLocal() as db:
+        await seed_demo_data(db)
+        await governance.ensure_default_legal_docs(db)
+        await ensure_default_monetization_data(db)
+    yield
+
+
+app = FastAPI(
+    title="ROVANTA Mobility API",
+    version="1.2.0",
+    description="Tanzania Vehicle Rental Marketplace & Fleet SaaS API (OWASP Hardened)",
+    lifespan=lifespan,
+)
+
+# Defense-in-Depth OWASP Security Middleware (Headers, Rate Limiting, Anti-DDoS, WAF, CSRF)
+app.add_middleware(SecurityDefenseMiddleware)
+
+# Hardened CORS: explicit trusted origins from CORS_ORIGINS env (Vercel/custom domain) + LAN/dev regex
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[o for o in settings.cors_list if o != "*"],
+    allow_origin_regex=r"^https?://(localhost|127\.0\.0\.1|192\.168\.\d+\.\d+|10\.\d+\.\d+\.\d+|([a-z0-9-]+\.)*vercel\.app|([a-z0-9-]+\.)*rovanta\.(tz|com))(:\d+)?$",
+    allow_credentials=True,
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type", "X-Requested-With", "X-CSRF-Token"],
+)
+
+app.include_router(admin.router)
+app.include_router(auth.router)
+app.include_router(vehicles.router)
+app.include_router(bookings.router)
+app.include_router(drivers.router)
+app.include_router(driver_bookings.router)
+app.include_router(chat.router)
+app.include_router(notifications.router)
+app.include_router(payments.router)
+app.include_router(uploads.router)
+app.include_router(verifications.router)
+app.include_router(governance.router)
+app.include_router(monetization.router)
+app.include_router(support.router)
+
+Path("/app/uploads/vehicles").mkdir(parents=True, exist_ok=True)
+Path("/app/uploads/avatars").mkdir(parents=True, exist_ok=True)
+Path("/app/private_evidence").mkdir(parents=True, exist_ok=True)
+Path("/app/private_driver_docs").mkdir(parents=True, exist_ok=True)
+Path("/app/private_verifications").mkdir(parents=True, exist_ok=True)
+app.mount("/uploads", StaticFiles(directory="/app/uploads"), name="uploads")
+
+
+@app.get("/health")
+async def health():
+    db_ok = False
+    redis_ok = False
+    try:
+        async with AsyncSessionLocal() as db:
+            await db.execute(text("SELECT 1"))
+            db_ok = True
+    except Exception:
+        pass
+    try:
+        redis_ok = bool(await redis_client.ping())
+    except Exception:
+        pass
+    return {
+        "status": "ok" if (db_ok and redis_ok) else "degraded",
+        "service": "rovanta-fastapi",
+        "postgres": db_ok,
+        "redis": redis_ok,
+    }

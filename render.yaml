@@ -1,0 +1,91 @@
+# ROVANTA Render Blueprint (Docker Deployment)
+# Deploy via Render Dashboard -> New -> Blueprint -> Connect this GitHub repo.
+# Frontend (frontend/) deploys separately to Vercel.
+
+databases:
+  - name: rovanta-db
+    databaseName: rovanta_db
+    user: rovanta
+    plan: free # Upgrade to starter/basic-256mb for production
+
+services:
+  - type: keyvalue
+    name: rovanta-redis
+    plan: free # Upgrade to starter for production
+    ipAllowList: [] # Internal Render private network only
+
+  - type: web
+    name: rovanta-backend
+    runtime: docker
+    dockerfilePath: ./backend/Dockerfile
+    dockerContext: ./backend
+    plan: starter # Starter supports Persistent Disk + zero spin-down
+    healthCheckPath: /health
+    disk:
+      name: rovanta-uploads
+      mountPath: /app/uploads
+      sizeGB: 5
+    envVars:
+      - key: DATABASE_URL
+        fromDatabase:
+          name: rovanta-db
+          property: connectionString
+      - key: REDIS_URL
+        fromService:
+          type: keyvalue
+          name: rovanta-redis
+          property: connectionString
+      - key: JWT_SECRET
+        generateValue: true
+      - key: CHAT_SECRET_KEY
+        sync: false # Set same strong random secret on BOTH rovanta-backend and rovanta-realtime-chat
+      - key: PII_ENCRYPTION_KEY
+        generateValue: true
+      - key: REALTIME_CHAT_URL
+        value: https://rovanta-realtime-chat.onrender.com
+      - key: CORS_ORIGINS
+        sync: false # Set to your Vercel URL, e.g. https://rovanta.vercel.app
+      - key: APP_PUBLIC_URL
+        sync: false # Set to your Vercel URL, e.g. https://rovanta.vercel.app
+      - key: SMTP_ENABLED
+        value: "true"
+      - key: SMTP_HOST
+        value: smtp.gmail.com
+      - key: SMTP_PORT
+        value: "587"
+      - key: SMTP_USE_TLS
+        value: "true"
+      - key: SMTP_FROM_NAME
+        value: Rovanta
+      - key: SMTP_USERNAME
+        sync: false
+      - key: SMTP_FROM_EMAIL
+        sync: false
+      - key: SMTP_PASSWORD
+        sync: false
+
+  - type: web
+    name: rovanta-realtime-chat
+    runtime: docker
+    dockerfilePath: ./realtime-chat/Dockerfile
+    dockerContext: ./realtime-chat
+    plan: starter # Recommended so WebSockets stay always-on
+    envVars:
+      - key: MIX_ENV
+        value: dev
+      - key: DATABASE_URL
+        fromDatabase:
+          name: rovanta-db
+          property: connectionString
+      - key: SECRET_KEY
+        sync: false # MUST match rovanta-backend CHAT_SECRET_KEY
+      - key: BACKEND_URL
+        value: https://rovanta-backend.onrender.com
+      - key: STUN_URLS
+        value: stun:stun.relay.metered.ca:80,stun:stun.l.google.com:19302,stun:stun.cloudflare.com:3478
+      - key: EXTERNAL_TURN_URLS
+        value: turn:global.relay.metered.ca:80,turn:global.relay.metered.ca:80?transport=tcp,turn:global.relay.metered.ca:443,turns:global.relay.metered.ca:443?transport=tcp
+      - key: EXTERNAL_TURN_USERNAME
+        sync: false
+      - key: EXTERNAL_TURN_CREDENTIAL
+        sync: false

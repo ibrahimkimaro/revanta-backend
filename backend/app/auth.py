@@ -1,0 +1,176 @@
+import base64
+import hashlib
+import hmac
+import json
+import secrets
+import time
+from uuid import UUID
+
+import jwt
+from fastapi import Depends, HTTPException, status
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.config import settings
+from app.database import get_db, redis_client
+from app.models import User
+from app.security import hash_password_strong, verify_password_strong
+
+bearer_scheme = HTTPBearer(auto_error=False)
+SESSION_KEY_PREFIX = "rovanta:session:"
+
+
+def session_ttl_seconds() -> int:
+    return max(60, int(settings.session_timeout_seconds))
+
+
+def hash_password(password: str) -> str:
+    """Memory-hard scrypt password hashing (OWASP compliant)."""
+    return hash_password_strong(password)
+
+
+def verify_password(password: str, stored_hash: str | None) -> bool:
+    ok, _needs_rehash = verify_password_strong(password, stored_hash)
+    return ok
+
+
+def verify_password_with_upgrade(password: str, stored_hash: str | None) -> tuple[bool, bool]:
+    return verify_password_strong(password, stored_hash)
+
+
+async def create_session_token(
+    user: User,
+    ttl_seconds: int | None = None,
+    existing_sid: str | None = None,
+) -> tuple[str, str, int]:
+    """
+    Create a 5-minute JWT bound to a Redis session key (`sid`).
+    Returns (access_token, sid, expires_at_unix_seconds).
+    """
+    ttl = ttl_seconds or session_ttl_seconds()
+    sid = existing_sid or secrets.token_hex(16)
+    exp = int(time.time()) + ttl
+    payload = {
+        "sub": str(user.id),
+        "email": user.email,
+        "username": user.username,
+        "sid": sid,
+        "exp": exp,
+    }
+    token = jwt.encode(payload, settings.jwt_secret, algorithm="HS256")
+    try:
+        await redis_client.set(f"{SESSION_KEY_PREFIX}{sid}", str(user.id), ex=ttl)
+    except Exception:
+        # JWT exp still strictly enforces the 5-minute timeout if Redis is unreachable
+        pass
+    return token, sid, exp
+
+
+async def revoke_session_sid(sid: str | None) -> None:
+    if not sid:
+        return
+    try:
+        await redis_client.delete(f"{SESSION_KEY_PREFIX}{sid}")
+    except Exception:
+        pass
+
+
+def create_access_token(user: User, ttl_seconds: int | None = None) -> str:
+    ttl = ttl_seconds or session_ttl_seconds()
+    payload = {
+        "sub": str(user.id),
+        "email": user.email,
+        "username": user.username,
+        "exp": int(time.time()) + ttl,
+    }
+    return jwt.encode(payload, settings.jwt_secret, algorithm="HS256")
+
+
+def generate_chat_token(user: User, ttl_seconds: int | None = None) -> str:
+    """
+    Matches RealtimeChatWeb.UserSocket.verify/1 in Phoenix realtime-chat:
+    base64url(json claims) + "." + base64url(HMAC-SHA256(secret, "chat." + claims_part))
+    """
+    ttl = ttl_seconds or (session_ttl_seconds() + 60)
+    claims = {
+        "sub": str(user.id),
+        "name": user.business_name or user.full_name,
+        "username": user.username,
+        "admin": bool(user.is_admin),
+        "exp": int(time.time()) + ttl,
+    }
+    part = base64.urlsafe_b64encode(json.dumps(claims, separators=(",", ":")).encode()).rstrip(b"=").decode()
+    sig = hmac.new(
+        settings.chat_secret_key.encode("utf-8"),
+        f"chat.{part}".encode("utf-8"),
+        hashlib.sha256,
+    ).digest()
+    sig_b64 = base64.urlsafe_b64encode(sig).rstrip(b"=").decode()
+    return f"{part}.{sig_b64}"
+
+
+async def _validate_payload(token_str: str) -> tuple[UUID, str | None]:
+    try:
+        payload = jwt.decode(token_str, settings.jwt_secret, algorithms=["HS256"])
+        user_id = UUID(payload["sub"])
+        sid = payload.get("sid")
+    except jwt.ExpiredSignatureError:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Session timed out after 5 minutes of inactivity. Please sign in again.",
+        )
+    except Exception:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid or expired session token.",
+        )
+
+    if sid:
+        try:
+            active_uid = await redis_client.get(f"{SESSION_KEY_PREFIX}{sid}")
+            if not active_uid or active_uid != str(user_id):
+                raise HTTPException(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail="Session timed out or signed out. Please sign in again.",
+                )
+        except HTTPException:
+            raise
+        except Exception:
+            # Allow JWT exp validation when Redis is temporarily unavailable
+            pass
+
+    return user_id, sid
+
+
+async def get_user_from_token_str(token_str: str, db: AsyncSession) -> User:
+    user_id, sid = await _validate_payload(token_str)
+    result = await db.execute(select(User).where(User.id == user_id))
+    user = result.scalar_one_or_none()
+    if not user:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="User not found")
+    setattr(user, "_session_sid", sid)
+    return user
+
+
+async def get_current_user(
+    credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
+    db: AsyncSession = Depends(get_db),
+) -> User:
+    if not credentials:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Authentication required")
+    return await get_user_from_token_str(credentials.credentials, db)
+
+
+async def get_optional_user(
+    credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
+    db: AsyncSession = Depends(get_db),
+) -> User | None:
+    if not credentials:
+        return None
+    try:
+        user_id, _sid = await _validate_payload(credentials.credentials)
+    except HTTPException:
+        return None
+    result = await db.execute(select(User).where(User.id == user_id))
+    return result.scalar_one_or_none()
