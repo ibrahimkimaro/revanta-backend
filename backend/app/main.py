@@ -10,12 +10,14 @@ from app.database import AsyncSessionLocal, Base, engine, redis_client
 from app.middleware.security_middleware import SecurityDefenseMiddleware
 from app.routers import (
     admin,
+    ai,
     auth,
     bookings,
     chat,
     driver_bookings,
     drivers,
     governance,
+    locations,
     monetization,
     notifications,
     payments,
@@ -364,6 +366,7 @@ app.add_middleware(
 )
 
 app.include_router(admin.router)
+app.include_router(ai.router)
 app.include_router(auth.router)
 app.include_router(vehicles.router)
 app.include_router(bookings.router)
@@ -375,6 +378,7 @@ app.include_router(payments.router)
 app.include_router(uploads.router)
 app.include_router(verifications.router)
 app.include_router(governance.router)
+app.include_router(locations.router)
 app.include_router(monetization.router)
 app.include_router(support.router)
 
