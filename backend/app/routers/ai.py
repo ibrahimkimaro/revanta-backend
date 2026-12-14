@@ -2,18 +2,21 @@
 
 from __future__ import annotations
 
-from collections import deque
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+import hashlib
+import math
 import time
 from typing import Any
 
 import httpx
-from fastapi import APIRouter, Depends, Header, HTTPException
+from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from pydantic import BaseModel, Field
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.ai.engine import (
     clean_ai_text,
+    discover_gemini_models,
     discover_ollama,
     generate_rovanta_reply,
     load_ai_config,
@@ -23,15 +26,49 @@ from app.ai.engine import (
 from app.ai.knowledge import relevant_knowledge
 from app.ai.live_context import build_live_rovanta_context
 from app.auth import get_current_user, get_user_from_token_str
-from app.database import get_db
-from app.models import User
+from app.database import get_db, redis_client
+from app.models import AiUsageRecord, User
 from app.routers.admin import record_audit, require_admin
 
 router = APIRouter(prefix="/api/ai", tags=["ai"])
 
-# Lightweight in-process AI telemetry ring buffer (privacy-safe: stores no PII)
-_AI_USAGE_LOGS: deque[dict[str, Any]] = deque(maxlen=100)
-_AI_PROVIDER_COUNTS: dict[str, int] = {"ollama": 0, "gemini": 0, "huggingface": 0, "fallback": 0}
+_RESERVE_AI_USAGE_SCRIPT = """
+local requests = tonumber(redis.call('GET', KEYS[1]) or '0')
+if requests >= tonumber(ARGV[1]) then return 1 end
+local daily = tonumber(redis.call('GET', KEYS[2]) or '0')
+local monthly = tonumber(redis.call('GET', KEYS[3]) or '0')
+local reserve = tonumber(ARGV[2])
+local daily_limit = tonumber(ARGV[3])
+local monthly_limit = tonumber(ARGV[4])
+if daily_limit > 0 and daily + reserve > daily_limit then return 2 end
+if monthly_limit > 0 and monthly + reserve > monthly_limit then return 3 end
+requests = redis.call('INCR', KEYS[1])
+if requests == 1 then redis.call('EXPIRE', KEYS[1], tonumber(ARGV[5])) end
+if reserve > 0 then
+  daily = redis.call('INCRBY', KEYS[2], reserve)
+  monthly = redis.call('INCRBY', KEYS[3], reserve)
+  if daily == reserve then redis.call('EXPIRE', KEYS[2], tonumber(ARGV[6])) end
+  if monthly == reserve then redis.call('EXPIRE', KEYS[3], tonumber(ARGV[7])) end
+end
+return 0
+"""
+
+_RECONCILE_AI_USAGE_SCRIPT = """
+local difference = tonumber(ARGV[1])
+if difference < 0 then
+  for i = 1, 2 do
+    local current = tonumber(redis.call('GET', KEYS[i]) or '0')
+    redis.call('SET', KEYS[i], math.max(0, current + difference), 'KEEPTTL')
+    if redis.call('TTL', KEYS[i]) < 0 then redis.call('EXPIRE', KEYS[i], tonumber(ARGV[i + 1])) end
+  end
+elseif difference > 0 then
+  for i = 1, 2 do
+    redis.call('INCRBY', KEYS[i], difference)
+    if redis.call('TTL', KEYS[i]) < 0 then redis.call('EXPIRE', KEYS[i], tonumber(ARGV[i + 1])) end
+  end
+end
+return 1
+"""
 
 
 class ChatTurn(BaseModel):
@@ -48,17 +85,94 @@ class AiConsentRequest(BaseModel):
     granted: bool
 
 
+class AdminAiLimitsUpdate(BaseModel):
+    max_tokens_per_reply: int = Field(ge=1, le=32768)
+    temperature: float = Field(ge=0, le=2)
+    rate_limit_rpm_per_user: int = Field(ge=1, le=600)
+    guest_rpm_limit: int = Field(ge=1, le=600)
+    daily_token_limit_per_user: int = Field(ge=1, le=10000000)
+    monthly_token_limit_per_user: int = Field(ge=1, le=100000000)
+
+
 class AdminAiConfigUpdate(BaseModel):
     provider: str = Field(pattern="^(auto|ollama|gemini|huggingface)$")
     ollama: dict[str, Any] | None = None
     gemini: dict[str, Any] | None = None
     huggingface: dict[str, Any] | None = None
+    limits: AdminAiLimitsUpdate | None = None
 
 
 class AdminBenchmarkRequest(BaseModel):
     model: str = Field(min_length=1, max_length=120)
     prompt: str = Field(default="Introduce ROVANTA Tanzania in one concise sentence.", max_length=400)
     endpoint: str | None = None
+
+
+def _ai_usage_keys(user_id: str | None, client_ip: str, now: datetime) -> tuple[list[str], list[int]]:
+    identity = f"user:{user_id}" if user_id else f"guest:{hashlib.sha256(client_ip.encode()).hexdigest()}"
+    prefix = f"rovanta:ai:usage:{identity}"
+    day_end = now.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)
+    month_end = (now.replace(day=1, hour=0, minute=0, second=0, microsecond=0) + timedelta(days=32)).replace(day=1)
+    return (
+        [f"{prefix}:rpm", f"{prefix}:daily", f"{prefix}:monthly"],
+        [
+            60,
+            max(1, math.ceil((day_end - now).total_seconds())),
+            max(1, math.ceil((month_end - now).total_seconds())),
+        ],
+    )
+
+
+async def _reserve_ai_usage(
+    *,
+    user: User | None,
+    client_ip: str,
+    limits: dict[str, Any],
+    estimated_tokens: int,
+) -> tuple[list[str], int, list[int]]:
+    now = datetime.now(timezone.utc)
+    keys, ttls = _ai_usage_keys(str(user.id) if user else None, client_ip, now)
+    rpm_limit = int(
+        limits.get("rate_limit_rpm_per_user", 12)
+        if user
+        else limits.get("guest_rpm_limit", 6)
+    )
+    try:
+        result = await redis_client.eval(
+            _RESERVE_AI_USAGE_SCRIPT,
+            3,
+            *keys,
+            rpm_limit,
+            estimated_tokens,
+            int(limits.get("daily_token_limit_per_user", 60000)),
+            int(limits.get("monthly_token_limit_per_user", 600000)),
+            *ttls,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail="AI usage limits are unavailable; please try again shortly.") from exc
+
+    if result == 1:
+        raise HTTPException(status_code=429, detail="AI request rate limit reached. Please try again in a minute.")
+    if result == 2:
+        raise HTTPException(status_code=429, detail="Your daily AI token limit has been reached.")
+    if result == 3:
+        raise HTTPException(status_code=429, detail="Your monthly AI token limit has been reached.")
+    return keys[1:], estimated_tokens, ttls[1:]
+
+
+async def _reconcile_ai_usage(
+    keys: list[str], reserved_tokens: int, actual_tokens: int, ttls: list[int]
+) -> None:
+    try:
+        await redis_client.eval(
+            _RECONCILE_AI_USAGE_SCRIPT,
+            2,
+            *keys,
+            actual_tokens - reserved_tokens,
+            *ttls,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail="AI usage could not be reconciled; please contact support.") from exc
 
 
 async def _optional_current_user(
@@ -79,6 +193,7 @@ async def _optional_current_user(
 @router.post("/chat")
 async def ai_chat(
     payload: AiChatRequest,
+    request: Request,
     db: AsyncSession = Depends(get_db),
     current_user: User | None = Depends(_optional_current_user),
 ):
@@ -86,9 +201,24 @@ async def ai_chat(
     Direct, intelligent ROVANTA AI assistant endpoint.
     Works for both signed-in users (with strictly scoped personal context) and public visitors.
     """
+    cfg = await load_ai_config(db)
+    limits = cfg.get("limits") or {}
     knowledge_block = relevant_knowledge(payload.message)
     live_context, quick_links = await build_live_rovanta_context(db, payload.message, current_user)
     system_prompt = f"{knowledge_block}\n\n{live_context}"
+    input_text = system_prompt + payload.message + "".join(turn.content for turn in payload.history[-8:])
+    max_tokens = int(limits.get("max_tokens_per_reply") or 1024)
+    estimated_tokens = math.ceil(len(input_text.encode("utf-8")) / 3) + max_tokens * 3
+    client_ip = (
+        request.headers.get("x-forwarded-for", "").split(",", 1)[0].strip()
+        or (request.client.host if request.client else "unknown")
+    )
+    usage_keys, reserved_tokens, usage_ttls = await _reserve_ai_usage(
+        user=current_user,
+        client_ip=client_ip,
+        limits=limits,
+        estimated_tokens=estimated_tokens,
+    )
 
     result = await generate_rovanta_reply(
         db=db,
@@ -98,26 +228,34 @@ async def ai_chat(
         current_user=current_user,
         enable_tools=True,
     )
+    usage = result.get("usage") or {}
+    prompt_tokens = int(usage.get("prompt_tokens") or 0)
+    completion_tokens = int(usage.get("completion_tokens") or 0)
+    total_tokens = int(usage.get("total_tokens") or (prompt_tokens + completion_tokens))
+    await _reconcile_ai_usage(usage_keys, reserved_tokens, total_tokens, usage_ttls)
+
+    db.add(
+        AiUsageRecord(
+            user_id=current_user.id if current_user else None,
+            provider=str(result.get("provider") or "fallback"),
+            model=str(result.get("model") or "unknown")[:160],
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            total_tokens=total_tokens,
+            latency_ms=int(result.get("latency_ms") or 0),
+            succeeded=result.get("provider") != "fallback",
+        )
+    )
+    try:
+        await db.commit()
+    except Exception as exc:
+        await db.rollback()
+        raise HTTPException(
+            status_code=503,
+            detail="AI usage could not be recorded. Please retry shortly.",
+        ) from exc
 
     prov = result.get("provider", "fallback")
-    _AI_PROVIDER_COUNTS[prov] = _AI_PROVIDER_COUNTS.get(prov, 0) + 1
-    _AI_USAGE_LOGS.appendleft(
-        {
-            "at": datetime.now(timezone.utc).isoformat(),
-            "user_name": current_user.full_name if current_user else "Public Visitor",
-            "user_role": (
-                "admin"
-                if (current_user and current_user.is_admin)
-                else (current_user.account_type if current_user else "guest")
-            ),
-            "provider": prov,
-            "model": result.get("model", "unknown"),
-            "latency_ms": result.get("latency_ms", 0),
-            "prompt_preview": payload.message[:90],
-            "ok": prov != "fallback",
-        }
-    )
-
     return {
         "reply": result["reply"],
         "provider": prov,
@@ -204,12 +342,55 @@ async def admin_ai_monitoring(
         except Exception:
             detailed_models = [{"name": n, "size_gb": 0, "is_loaded": False, "is_active": False} for n in ollama_models]
 
-    logs = list(_AI_USAGE_LOGS)
-    total_requests = len(logs)
-    avg_latency_ms = int(sum(l["latency_ms"] for l in logs) / total_requests) if total_requests else 0
-    success_rate = (
-        round((sum(1 for l in logs if l["ok"]) / total_requests) * 100, 1) if total_requests else 100.0
-    )
+    since = datetime.now(timezone.utc) - timedelta(days=30)
+    totals = (
+        await db.execute(
+            select(
+                func.count(AiUsageRecord.id),
+                func.coalesce(func.sum(AiUsageRecord.prompt_tokens), 0),
+                func.coalesce(func.sum(AiUsageRecord.completion_tokens), 0),
+                func.coalesce(func.sum(AiUsageRecord.total_tokens), 0),
+                func.coalesce(func.avg(AiUsageRecord.latency_ms), 0),
+                func.count(AiUsageRecord.id).filter(AiUsageRecord.succeeded.is_(True)),
+            ).where(AiUsageRecord.created_at >= since)
+        )
+    ).one()
+    total_requests = int(totals[0] or 0)
+    success_rate = round((int(totals[5] or 0) / total_requests) * 100, 1) if total_requests else 100.0
+    provider_usage = (
+        await db.execute(
+            select(
+                AiUsageRecord.provider,
+                func.count(AiUsageRecord.id),
+                func.coalesce(func.sum(AiUsageRecord.total_tokens), 0),
+            )
+            .where(AiUsageRecord.created_at >= since)
+            .group_by(AiUsageRecord.provider)
+        )
+    ).all()
+    recent_records = (
+        await db.execute(
+            select(AiUsageRecord, User.full_name, User.account_type)
+            .outerjoin(User, User.id == AiUsageRecord.user_id)
+            .order_by(AiUsageRecord.created_at.desc())
+            .limit(30)
+        )
+    ).all()
+    recent_logs = [
+        {
+            "at": record.created_at.isoformat() if record.created_at else "",
+            "user_name": user_name or ("Public Visitor" if record.user_id is None else "Deleted user"),
+            "user_role": user_role or ("guest" if record.user_id is None else "user"),
+            "provider": record.provider,
+            "model": record.model,
+            "latency_ms": record.latency_ms,
+            "prompt_tokens": record.prompt_tokens,
+            "completion_tokens": record.completion_tokens,
+            "total_tokens": record.total_tokens,
+            "ok": record.succeeded,
+        }
+        for record, user_name, user_role in recent_records
+    ]
 
     return {
         "config": mask_ai_config(cfg),
@@ -220,12 +401,29 @@ async def admin_ai_monitoring(
         },
         "stats": {
             "total_requests": total_requests,
-            "avg_latency_ms": avg_latency_ms,
+            "avg_latency_ms": int(totals[4] or 0),
             "success_rate": success_rate,
-            "provider_counts": dict(_AI_PROVIDER_COUNTS),
+            "provider_counts": {provider: int(count) for provider, count, _ in provider_usage},
+            "prompt_tokens": int(totals[1] or 0),
+            "completion_tokens": int(totals[2] or 0),
+            "total_tokens": int(totals[3] or 0),
+            "provider_tokens": {provider: int(tokens) for provider, _, tokens in provider_usage},
+            "period_days": 30,
         },
-        "recent_logs": logs[:30],
+        "recent_logs": recent_logs,
     }
+
+
+@router.get("/admin/gemini/models")
+async def admin_gemini_models(
+    db: AsyncSession = Depends(get_db),
+    _admin: User = Depends(require_admin),
+):
+    cfg = await load_ai_config(db)
+    result = await discover_gemini_models((cfg.get("gemini") or {}).get("api_key") or "")
+    if not result.get("ok"):
+        raise HTTPException(status_code=502, detail=result.get("error") or "Gemini model discovery failed.")
+    return result
 
 
 @router.get("/admin/config")
