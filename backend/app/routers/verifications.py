@@ -2,7 +2,6 @@ from __future__ import annotations
 
 from datetime import date, datetime, timedelta, timezone
 import hashlib
-from pathlib import Path
 import secrets
 from uuid import UUID
 
@@ -43,10 +42,10 @@ from app.security import (
 )
 from app.services.email_service import fire_and_forget_email
 from app.services.realtime_sync import publish_admin_event, publish_user_event
+from app.services.storage_service import storage_service
 
 router = APIRouter(prefix="/api/verifications", tags=["verifications"])
 
-PRIVATE_VERIFICATIONS_DIR = Path("/app/private_verifications")
 ALLOWED_IMAGE_TYPES = {
     "image/jpeg": ".jpg",
     "image/jpg": ".jpg",
@@ -140,21 +139,28 @@ async def _get_retention_policy(db: AsyncSession) -> dict:
     }
 
 
-def _secure_delete_file(stored_name: str | None) -> bool:
-    """Overwrite encrypted file with random bytes before unlinking from private storage."""
+async def _secure_delete_file(stored_name: str | None) -> bool:
+    """Overwrite encrypted object before deletion from private storage."""
     if not stored_name:
         return False
-    file_path = PRIVATE_VERIFICATIONS_DIR / Path(stored_name).name
-    if not file_path.exists():
-        return False
+    safe_name = stored_name.rsplit("/", 1)[-1]
+    key = (
+        stored_name
+        if stored_name.startswith("private_verifications/")
+        else f"private_verifications/{safe_name}"
+    )
     try:
-        size = file_path.stat().st_size
-        if size > 0:
-            file_path.write_bytes(secrets.token_bytes(min(size, 65536)))
-        file_path.unlink(missing_ok=True)
-        return True
-    except Exception:
+        content = await storage_service.get(key)
+    except FileNotFoundError:
         return False
+    await storage_service.put(
+        key,
+        secrets.token_bytes(len(content)),
+        "application/octet-stream",
+        "identity_verification",
+    )
+    await storage_service.delete(key, "identity_verification")
+    return True
 
 
 def _serialize_doc(doc: VerificationDocument, *, mask_for_owner: bool = False) -> dict:
@@ -231,10 +237,14 @@ async def _validate_and_encrypt_upload(
         raise HTTPException(status_code=400, detail=threat_reason or "Uploaded file failed security scan.")
 
     file_sha256 = hashlib.sha256(data).hexdigest()
-    PRIVATE_VERIFICATIONS_DIR.mkdir(parents=True, exist_ok=True)
     stored_name = f"kyc_{doc_type}_{side}_{secrets.token_hex(16)}{ext}"
     encrypted_blob = encrypt_file_bytes(data, aad=f"kyc:{user_id}:{doc_type}:{side}")
-    (PRIVATE_VERIFICATIONS_DIR / stored_name).write_bytes(encrypted_blob)
+    await storage_service.put(
+        f"private_verifications/{stored_name}",
+        encrypted_blob,
+        "application/octet-stream",
+        "identity_verification",
+    )
     stored_filename = sanitize_text(upload.filename or stored_name, max_len=220) or stored_name
     return stored_name, stored_filename, content_type, file_sha256
 
@@ -374,7 +384,7 @@ async def submit_verification_document(
             file, user_id=current_user.id, doc_type=clean_type, side="front"
         )
         if old_front and old_front != stored_name:
-            _secure_delete_file(old_front)
+            await _secure_delete_file(old_front)
 
     if back_file is not None and back_file.filename:
         old_back = back_stored_name
@@ -382,7 +392,7 @@ async def submit_verification_document(
             back_file, user_id=current_user.id, doc_type=clean_type, side="back"
         )
         if old_back and old_back != back_stored_name:
-            _secure_delete_file(old_back)
+            await _secure_delete_file(old_back)
 
     if not stored_name:
         raise HTTPException(
@@ -700,11 +710,17 @@ async def get_verification_document_image(
         await db.commit()
         raise HTTPException(status_code=403, detail="Not authorized to view this private verification document")
 
-    file_path = PRIVATE_VERIFICATIONS_DIR / Path(rel_path).name
-    if not file_path.exists():
+    safe_name = rel_path.rsplit("/", 1)[-1]
+    key = (
+        rel_path
+        if rel_path.startswith("private_verifications/")
+        else f"private_verifications/{safe_name}"
+    )
+    try:
+        raw_bytes = await storage_service.get(key, "identity_verification")
+    except FileNotFoundError:
         raise HTTPException(status_code=404, detail="Stored verification file not found on server")
 
-    raw_bytes = file_path.read_bytes()
     # Try side-scoped AAD first, fallback to legacy AAD for older uploads
     plain_bytes: bytes | None = None
     for aad_candidate in (f"kyc:{doc.user_id}:{doc.doc_type}:{side}", f"kyc:{doc.user_id}:{doc.doc_type}"):
@@ -723,7 +739,7 @@ async def get_verification_document_image(
             "Cache-Control": "private, no-store, max-age=0",
             "Pragma": "no-cache",
             "X-Content-Type-Options": "nosniff",
-            "Content-Disposition": f'inline; filename="{(filename or file_path.name).replace(chr(34), "")}"',
+            "Content-Disposition": f'inline; filename="{(filename or safe_name).replace(chr(34), "")}"',
         },
     )
 
@@ -860,8 +876,8 @@ async def admin_run_retention_and_expiry_sweep(
 
     purged_count = 0
     for doc in expired_retention_docs:
-        _secure_delete_file(doc.image_path)
-        _secure_delete_file(doc.back_image_path)
+        await _secure_delete_file(doc.image_path)
+        await _secure_delete_file(doc.back_image_path)
         doc.image_path = None
         doc.image_filename = None
         doc.back_image_path = None
@@ -942,8 +958,8 @@ async def admin_purge_document_files(
         raise HTTPException(status_code=404, detail="Verification document not found.")
 
     now = datetime.now(timezone.utc)
-    _secure_delete_file(doc.image_path)
-    _secure_delete_file(doc.back_image_path)
+    await _secure_delete_file(doc.image_path)
+    await _secure_delete_file(doc.back_image_path)
 
     doc.image_path = None
     doc.image_filename = None
@@ -1091,8 +1107,8 @@ async def admin_review_verification_document(
 
     # Optional auto-purge on verify if configured in retention policy
     if payload.status == "VERIFIED" and policy.get("auto_purge_on_verify"):
-        _secure_delete_file(doc.image_path)
-        _secure_delete_file(doc.back_image_path)
+        await _secure_delete_file(doc.image_path)
+        await _secure_delete_file(doc.back_image_path)
         doc.image_path = None
         doc.image_filename = None
         doc.back_image_path = None

@@ -6,6 +6,7 @@ from pydantic import BaseModel, EmailStr, Field
 class UserPublic(BaseModel):
     id: UUID
     email: str
+    account_verified: bool = True
     username: str
     full_name: str
     phone: str | None = None
@@ -85,6 +86,7 @@ class RegisterRequest(BaseModel):
     email: EmailStr
     password: str = Field(min_length=6, max_length=128)
     phone: str | None = None
+    verification_channel: str = Field(default="email", pattern="^(email|phone)$")
     account_type: str = Field(default="individual", pattern="^(individual|business|driver)$")
     business_name: str | None = None
     tin_number: str | None = None
@@ -95,14 +97,45 @@ class RegisterRequest(BaseModel):
 class LoginRequest(BaseModel):
     email: EmailStr
     password: str
+    remember_me: bool = False
 
 
 class AuthResponse(BaseModel):
     access_token: str
     chat_token: str
-    session_timeout_seconds: int = 300
+    session_timeout_seconds: int = 600
     expires_at: int | None = None
     user: UserPublic
+
+
+class AccountVerificationChallenge(BaseModel):
+    verification_required: bool = True
+    verification_method: str = "email_link"
+    email: EmailStr
+    channel: str = Field(pattern="^(email|phone)$")
+    destination_masked: str
+    expires_at: datetime
+    expired: bool = False
+    code_active: bool = True
+    delivery_accepted: bool = True
+    delivery_error_code: str | None = None
+    delivery_error: str | None = None
+    message: str
+    live_token: str | None = None
+    reopened: bool = False
+    reopened_at: datetime | None = None
+    input_available_at: datetime | None = None
+
+
+class VerifyAccountRequest(BaseModel):
+    email: EmailStr
+    code: str = Field(pattern=r"^\d{6}$")
+    remember_me: bool = False
+
+
+class VerifyEmailRequest(BaseModel):
+    token: str = Field(min_length=1, max_length=512)
+    remember_me: bool = False
 
 
 class AddonIn(BaseModel):
@@ -388,6 +421,7 @@ class BookingOut(BaseModel):
     owner_signature_data: str | None = None
     renter_signature_data: str | None = None
     agreement_hash: str | None = None
+    agreement_pdf_available: bool = False
     custom_agreement_text: str | None = None
     invoice_items: list[dict] = []
     late_fee_per_day_tzs: int = 50000
@@ -542,6 +576,7 @@ class DigitalReceiptOut(BaseModel):
     confirmed_at: datetime
     confirmed_by_name: str
     statement: str
+    pdf_available: bool = False
     generated_at: datetime
 
 

@@ -10,10 +10,11 @@ Every tool:
 from __future__ import annotations
 
 import json
+import re
 import uuid
 from typing import Any
 
-from sqlalchemy import desc, func, or_, select
+from sqlalchemy import case, desc, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models import (
@@ -27,32 +28,23 @@ from app.models import (
     VerificationDocument,
 )
 from app.services.routing_service import calculate_route, coords_for_city, haversine_km, search_locations
+from app.services.vehicle_categories import get_vehicle_categories, match_vehicle_categories
 
-# Bilingual English + Kiswahili category aliases for intelligent vehicle search
-CATEGORY_ALIASES: dict[str, list[str]] = {
-    "motorcycle": ["pikipiki", "bodaboda", "boda", "scooter", "moto", "motorbike", "motorcycle", "two-wheeler", "two wheeler"],
-    "bicycle": ["baiskeli", "bicycle", "bike", "ebike", "e-bike"],
-    "suv": ["suv", "prado", "land cruiser", "4x4", "safari", "harrier", "rav4", "vanguard"],
-    "sedan": ["sedan", "saloon", "corolla", "crown", "mark x", "ist", "vitz", "hatchback", "gari dogo"],
-    "truck": ["truck", "lori", "fuso", "canter", "pickup", "hilux", "heavy"],
-    "van": ["van", "hiace", "alphard", "noah", "coaster", "bus", "minibus", "basi"],
-    "tractor": ["tractor", "trekta", "agricultural", "farm"],
-    "boat": ["boat", "boti", "yacht", "speedboat", "dhows", "marine"],
-    "aircraft": ["jet", "airplane", "plane", "helicopter", "ndege", "helikopta", "aviation"],
-    "luxury": ["luxury", "vip", "executive", "mercedes", "bmw", "range rover", "lexus"],
+_SEARCH_STOP = {
+    "the", "and", "for", "with", "that", "this", "from", "have", "near", "around", "please",
+    "need", "find", "show", "looking", "look", "want", "search", "available", "vehicle", "vehicles",
+    "rent", "rental", "hire", "book", "any", "some", "good", "best", "cheap", "affordable",
+    "i", "me", "my", "we", "you", "your", "a", "an", "in", "on", "of", "to", "for", "at", "by",
+    "tafadhali", "nahitaji", "tafuta", "katika", "kwa", "na", "ya", "wa", "za",
 }
 
 
-def _normalize_category_terms(raw_query: str = "", raw_category: str = "") -> list[str]:
-    text = f"{raw_query} {raw_category}".lower()
-    matched: list[str] = []
-    for canonical, aliases in CATEGORY_ALIASES.items():
-        if any(a in text for a in aliases):
-            matched.append(canonical)
-            matched.extend(aliases[:4])
-    if raw_category.strip():
-        matched.append(raw_category.strip().lower())
-    return list(dict.fromkeys(matched))
+def _search_tokens(text: str) -> list[str]:
+    return list(
+        dict.fromkeys(
+            w for w in re.findall(r"[a-z0-9]{3,}", (text or "").lower()) if w not in _SEARCH_STOP
+        )
+    )
 
 
 def _a2ui_surface(surface_id: str, components: list[dict[str, Any]], data_model: dict[str, Any] | None = None) -> list[dict[str, Any]]:
@@ -86,7 +78,7 @@ AGENT_TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "search_vehicles",
-            "description": "Search live available vehicles in ROVANTA's PostgreSQL database by keyword, category (car, SUV, sedan, motorcycle/pikipiki, bicycle, truck, van, tractor, boat, jet), Tanzanian city/region, or max daily price in TZS. Automatically renders visual A2UI Vehicle Cards for the user.",
+            "description": "Search live available vehicles in ROVANTA's PostgreSQL database by keyword, category (SUV, Sedan, Motorcycle/Bodaboda, Bajaji/Tuk-Tuk, Scooter, Bicycle, Truck, Van, Tractor, Boat, Jet, Helicopter), Tanzanian city/region, or max daily price in TZS. Vehicle category is the primary search/filter signal; it searches all fields but prioritizes category matches and tolerates English/Kiswahili aliases and minor spelling mistakes (e.g. 'motorycle' -> Motorcycle). Automatically renders visual A2UI Vehicle Cards.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -244,27 +236,55 @@ async def execute_agent_tool(
         if max_price and isinstance(max_price, (int, float)) and max_price > 0:
             stmt = stmt.where(Vehicle.daily_rate_tzs <= int(max_price))
 
-        cat_terms = _normalize_category_terms(q_raw, cat_raw)
-        if cat_terms:
-            conds = []
-            for t in cat_terms[:8]:
-                conds.append(Vehicle.category.ilike(f"%{t}%"))
-                conds.append(Vehicle.title.ilike(f"%{t}%"))
-                conds.append(Vehicle.make.ilike(f"%{t}%"))
-                conds.append(Vehicle.model.ilike(f"%{t}%"))
+        categories = await get_vehicle_categories(db)
+        matched_categories = match_vehicle_categories(q_raw, categories)
+        if not matched_categories and cat_raw:
+            matched_categories = match_vehicle_categories(cat_raw, categories)
+        tokens = _search_tokens(f"{q_raw} {cat_raw}")
+        if matched_categories:
+            conds: list[Any] = [Vehicle.category.in_(matched_categories)]
+            for term in [q_raw, cat_raw, *tokens]:
+                term = term.strip()
+                if len(term) < 2:
+                    continue
+                pattern = f"%{term}%"
+                conds.extend(
+                    [
+                        Vehicle.title.ilike(pattern),
+                        Vehicle.category.ilike(pattern),
+                        Vehicle.make.ilike(pattern),
+                        Vehicle.model.ilike(pattern),
+                        Vehicle.city.ilike(pattern),
+                    ]
+                )
             stmt = stmt.where(or_(*conds))
         elif q_raw:
-            stmt = stmt.where(
-                or_(
-                    Vehicle.title.ilike(f"%{q_raw}%"),
-                    Vehicle.category.ilike(f"%{q_raw}%"),
-                    Vehicle.make.ilike(f"%{q_raw}%"),
-                    Vehicle.model.ilike(f"%{q_raw}%"),
-                    Vehicle.city.ilike(f"%{q_raw}%"),
+            conds = []
+            for term in [q_raw, *tokens]:
+                term = term.strip()
+                if len(term) < 2:
+                    continue
+                pattern = f"%{term}%"
+                conds.extend(
+                    [
+                        Vehicle.title.ilike(pattern),
+                        Vehicle.category.ilike(pattern),
+                        Vehicle.make.ilike(pattern),
+                        Vehicle.model.ilike(pattern),
+                        Vehicle.city.ilike(pattern),
+                    ]
                 )
-            )
+            if conds:
+                stmt = stmt.where(or_(*conds))
 
-        rows = (await db.execute(stmt.order_by(desc(Vehicle.created_at)).limit(6))).scalars().all()
+        if matched_categories:
+            stmt = stmt.order_by(
+                case((Vehicle.category.in_(matched_categories), 0), else_=1),
+                desc(Vehicle.created_at),
+            )
+        else:
+            stmt = stmt.order_by(desc(Vehicle.created_at))
+        rows = (await db.execute(stmt.limit(6))).scalars().all()
 
         if rows:
             cards = []
@@ -308,13 +328,22 @@ async def execute_agent_tool(
                     "component": "SectionHeader",
                     "props": {
                         "title": f"Available Vehicles ({len(rows)})",
-                        "subtitle": city_raw or cat_raw or q_raw or "Live ROVANTA Fleet",
+                        "subtitle": city_raw
+                        or (", ".join(matched_categories) if matched_categories else "")
+                        or cat_raw
+                        or q_raw
+                        or "Live ROVANTA Fleet",
                     },
                 },
                 *cards,
             ]
             return (
-                {"found": len(rows), "vehicles": summary_items, "ui_rendered": True},
+                {
+                    "found": len(rows),
+                    "matched_categories": matched_categories,
+                    "vehicles": summary_items,
+                    "ui_rendered": True,
+                },
                 _a2ui_surface(surf_id, components, {"count": len(rows)}),
             )
 
@@ -373,6 +402,8 @@ async def execute_agent_tool(
         return (
             {
                 "found": 0,
+                "matched_categories": matched_categories,
+                "query_interpreted_as": ", ".join(matched_categories) if matched_categories else (q_raw or cat_raw),
                 "available_categories": [{c: cnt} for c, cnt in avail_cats],
                 "available_cities": [{ct: cnt} for ct, cnt in avail_cities],
                 "ui_rendered": True,

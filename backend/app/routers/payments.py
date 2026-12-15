@@ -5,7 +5,7 @@ from pathlib import Path
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from fastapi.responses import FileResponse
+from fastapi.responses import Response
 from sqlalchemy import desc, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -14,6 +14,7 @@ from app.auth import get_current_user
 from app.config import settings
 from app.database import get_db
 from app.services.email_service import fire_and_forget_email
+from app.services.agreement_pdf_service import build_payment_receipt_pdf
 from app.services.monetization_service import post_vehicle_booking_commission, reverse_booking_commission
 from app.models import (
     Booking,
@@ -51,11 +52,9 @@ from app.services.payment_service import (
     push_payment_notification,
     record_payment_audit,
 )
+from app.services.storage_service import storage_service
 
 router = APIRouter(prefix="/api/payments", tags=["payments"])
-
-PRIVATE_EVIDENCE_DIR = Path("/app/private_evidence")
-
 
 def _profile_to_out(p: OwnerPaymentProfile) -> OwnerPaymentProfileOut:
     return OwnerPaymentProfileOut(
@@ -91,6 +90,7 @@ def _receipt_to_out(r: DigitalReceipt) -> DigitalReceiptOut:
         confirmed_at=r.confirmed_at,
         confirmed_by_name=r.confirmed_by_name,
         statement=r.statement,
+        pdf_available=bool(r.receipt_pdf_key),
         generated_at=r.generated_at,
     )
 
@@ -533,8 +533,11 @@ async def submit_mobile_money_payment(
     safe_evidence_path = None
     if payload.evidence_path:
         fname = Path(payload.evidence_path).name
-        candidate = PRIVATE_EVIDENCE_DIR / fname
-        if not candidate.exists():
+        if not fname.startswith(f"ev_{current_user.id.hex[:8]}_"):
+            raise HTTPException(status_code=400, detail="Uploaded payment evidence does not belong to this account.")
+        try:
+            await storage_service.get(f"private_evidence/{fname}", "payment_evidence")
+        except FileNotFoundError:
             raise HTTPException(status_code=400, detail="Uploaded payment evidence file could not be found.")
         safe_evidence_path = fname
 
@@ -1192,14 +1195,63 @@ async def get_payment_evidence_file(
     if current_user.id not in (booking.owner_id, booking.renter_id) and not current_user.is_admin:
         raise HTTPException(status_code=403, detail="Unauthorized to access this payment evidence.")
 
-    file_path = PRIVATE_EVIDENCE_DIR / Path(sub.evidence_path).name
-    if not file_path.exists():
+    stored_name = Path(sub.evidence_path).name
+    try:
+        content = await storage_service.get(
+            f"private_evidence/{stored_name}",
+            "payment_evidence",
+        )
+    except FileNotFoundError:
         raise HTTPException(status_code=404, detail="Evidence file missing from storage.")
 
-    return FileResponse(
-        path=str(file_path),
+    filename = (sub.evidence_filename or stored_name).replace('"', "").replace("\r", "").replace("\n", "")
+    return Response(
+        content=content,
         media_type=sub.evidence_mime or "application/octet-stream",
-        filename=sub.evidence_filename or file_path.name,
+        headers={
+            "Cache-Control": "private, no-store, max-age=0",
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
+
+
+@router.get("/receipts/{booking_id}/file")
+async def download_payment_receipt_pdf(
+    booking_id: UUID,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    booking = await _load_booking_full(db, booking_id)
+    if current_user.id not in (booking.owner_id, booking.renter_id):
+        raise HTTPException(status_code=403, detail="Only the renter or vehicle owner can access this receipt.")
+    receipt = (
+        await db.execute(select(DigitalReceipt).where(DigitalReceipt.booking_id == booking.id))
+    ).scalar_one_or_none()
+    if not receipt:
+        raise HTTPException(status_code=404, detail="Payment receipt not found.")
+    if not receipt.receipt_pdf_key:
+        receipt_key = f"private_receipts/{receipt.id}.pdf"
+        await storage_service.put(
+            receipt_key,
+            build_payment_receipt_pdf(booking, receipt),
+            "application/pdf",
+            "payment_receipt",
+        )
+        receipt.receipt_pdf_key = receipt_key
+        await db.commit()
+    try:
+        content = await storage_service.get(receipt.receipt_pdf_key, "payment_receipt")
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="Payment receipt file is missing from storage.") from exc
+    return Response(
+        content=content,
+        media_type="application/pdf",
+        headers={
+            "Cache-Control": "private, no-store, max-age=0",
+            "Content-Disposition": f'attachment; filename="payment-receipt-{receipt.receipt_number}.pdf"',
+            "X-Content-Type-Options": "nosniff",
+        },
     )
 
 

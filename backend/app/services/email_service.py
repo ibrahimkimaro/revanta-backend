@@ -9,10 +9,44 @@ import smtplib
 import ssl
 
 from app.config import settings
+from app.services.delivery_audit import record_delivery
 
 logger = logging.getLogger("rovanta.email")
 
 SYNTHETIC_DEMO_DOMAINS = ("@rovanta.tz", "@example.com", "@test.local")
+_LOCAL_SMTP_HOSTS = {"localhost", "127.0.0.1", "::1", "mailpit", "mailhog", "smtp"}
+
+
+def _is_local_smtp_host(host: str) -> bool:
+    return host.strip().lower() in _LOCAL_SMTP_HOSTS
+
+
+def email_delivery_ready() -> bool:
+    if not settings.smtp_enabled:
+        return False
+    host = settings.smtp_host.strip()
+    if not host:
+        return False
+    if _is_local_smtp_host(host):
+        return True
+    return bool(
+        settings.smtp_username.strip()
+        and settings.smtp_password.strip()
+        and (settings.smtp_from_email.strip() or settings.smtp_username.strip())
+    )
+
+
+def email_failure_code(error: str | None) -> str | None:
+    if not error:
+        return None
+    return {
+        "SMTP disabled": "smtp_disabled",
+        "SMTP credentials not configured": "smtp_not_configured",
+        "Synthetic demo email skipped": "synthetic_recipient_skipped",
+    }.get(error, "smtp_delivery_failed")
+
+
+_failure_code = email_failure_code
 
 
 def is_deliverable_email(email: str | None) -> bool:
@@ -120,6 +154,7 @@ def send_email_sync(
     cta_url: str | None = None,
     footer_note: str | None = None,
     force_send: bool = False,
+    delivery_kind: str | None = None,
 ) -> tuple[bool, str | None]:
     if not settings.smtp_enabled:
         return False, "SMTP disabled"
@@ -129,10 +164,16 @@ def send_email_sync(
 
     username = (settings.smtp_username or "").strip()
     password = (settings.smtp_password or "").replace(" ", "").strip()
-    from_email = (settings.smtp_from_email or username).strip()
+    host = settings.smtp_host.strip()
+    local_smtp = _is_local_smtp_host(host)
+    from_email = (settings.smtp_from_email or username or ("no-reply@rovanta.co.tz" if local_smtp else "")).strip()
     from_name = (settings.smtp_from_name or "Rovanta").strip()
 
-    if not username or not password:
+    if not host:
+        return False, "SMTP credentials not configured"
+    if not local_smtp and (not username or not password or not from_email):
+        return False, "SMTP credentials not configured"
+    if local_smtp and not from_email:
         return False, "SMTP credentials not configured"
 
     msg = EmailMessage()
@@ -169,16 +210,18 @@ def send_email_sync(
 
     def _transmit(ctx: ssl.SSLContext) -> None:
         if settings.smtp_port == 465:
-            with smtplib.SMTP_SSL(settings.smtp_host, settings.smtp_port, timeout=15, context=ctx) as server:
-                server.login(username, password)
+            with smtplib.SMTP_SSL(host, settings.smtp_port, timeout=15, context=ctx) as server:
+                if username and password:
+                    server.login(username, password)
                 server.send_message(msg)
         else:
-            with smtplib.SMTP(settings.smtp_host, settings.smtp_port, timeout=15) as server:
+            with smtplib.SMTP(host, settings.smtp_port, timeout=15) as server:
                 server.ehlo()
                 if settings.smtp_use_tls:
                     server.starttls(context=ctx)
                     server.ehlo()
-                server.login(username, password)
+                if username and password:
+                    server.login(username, password)
                 server.send_message(msg)
 
     try:
@@ -186,22 +229,34 @@ def send_email_sync(
         try:
             _transmit(context)
         except ssl.SSLCertVerificationError as ssl_err:
-            if not settings.smtp_allow_proxy_tls_fallback:
-                raise
-            logger.warning(
-                "SMTP TLS cert verify failed (%s) — likely local antivirus Mail Shield / TLS proxy; retrying with proxy TLS context.",
-                ssl_err,
-            )
-            _transmit(ssl._create_unverified_context())
-        logger.info("Email sent via SMTP to %s | subject=%s", to_email, subject)
+            logger.warning("SMTP TLS certificate validation failed (%s)", type(ssl_err).__name__)
+            raise
+        logger.info("Email accepted by SMTP provider")
         return True, None
     except Exception as exc:
-        logger.warning("SMTP send failed to %s: %s", to_email, exc)
-        return False, str(exc)
+        logger.warning("SMTP send failed (%s)", type(exc).__name__)
+        return False, "smtp_delivery_failed"
 
 
 async def send_email_async(**kwargs) -> tuple[bool, str | None]:
-    return await asyncio.to_thread(send_email_sync, **kwargs)
+    recipient = str(kwargs.get("to_email") or "")
+    purpose = str(
+        kwargs.get("delivery_kind")
+        or ("otp" if kwargs.get("highlight_code") else "transactional")
+    )
+    if purpose not in {"otp", "transactional", "email_verification", "admin_test"}:
+        purpose = "transactional"
+    otp_ref = kwargs.pop("otp_ref", None)
+    sent, error = await asyncio.to_thread(send_email_sync, **kwargs)
+    await record_delivery(
+        channel="email",
+        destination=recipient,
+        purpose=purpose,
+        status="accepted" if sent else "skipped" if error == "Synthetic demo email skipped" else "failed",
+        failure_code=email_failure_code(error),
+        otp_ref=otp_ref,
+    )
+    return sent, error
 
 
 def fire_and_forget_email(**kwargs) -> None:
@@ -210,4 +265,4 @@ def fire_and_forget_email(**kwargs) -> None:
         loop = asyncio.get_running_loop()
         loop.create_task(send_email_async(**kwargs))
     except RuntimeError:
-        send_email_sync(**kwargs)
+        asyncio.run(send_email_async(**kwargs))

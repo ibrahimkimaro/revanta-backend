@@ -1,7 +1,12 @@
 from pathlib import Path
 from contextlib import asynccontextmanager
-from fastapi import FastAPI
+import logging
+import mimetypes
+
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+from fastapi.responses import Response
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy import text
 
@@ -28,14 +33,34 @@ from app.routers import (
 )
 from app.seed import seed_demo_data
 from app.services.monetization_service import ensure_default_monetization_data
+from app.services.storage_service import StorageError, StoragePurpose, storage_service
+
+logger = logging.getLogger(__name__)
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    storage_service.validate_config()
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
         migrations = [
             'CREATE EXTENSION IF NOT EXISTS "uuid-ossp"',
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS account_verified BOOLEAN NOT NULL DEFAULT TRUE",
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS account_verification_channel VARCHAR(12) NOT NULL DEFAULT 'email'",
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS account_verification_expires_at TIMESTAMPTZ",
+            "ALTER TABLE delivery_logs ADD COLUMN IF NOT EXISTS otp_ref VARCHAR(64)",
+            """
+            CREATE TABLE IF NOT EXISTS email_verification_tokens (
+                id UUID PRIMARY KEY,
+                user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                token_hash VARCHAR(64) NOT NULL UNIQUE,
+                expires_at TIMESTAMPTZ NOT NULL,
+                used_at TIMESTAMPTZ,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )
+            """,
+            "CREATE INDEX IF NOT EXISTS ix_email_verification_tokens_user_id ON email_verification_tokens (user_id)",
+            "CREATE INDEX IF NOT EXISTS ix_email_verification_tokens_token_hash ON email_verification_tokens (token_hash)",
             # Ensure Phoenix Realtime Chat & Uploads tables exist on fresh Render / Neon PostgreSQL
             """
             CREATE TABLE IF NOT EXISTS chat_groups (
@@ -156,6 +181,8 @@ async def lifespan(_app: FastAPI):
             "ALTER TABLE bookings ADD COLUMN IF NOT EXISTS signing_otp_code VARCHAR(6)",
             "ALTER TABLE bookings ADD COLUMN IF NOT EXISTS signing_otp_expires_at TIMESTAMPTZ",
             "ALTER TABLE bookings ADD COLUMN IF NOT EXISTS agreement_hash VARCHAR(64)",
+            "ALTER TABLE bookings ADD COLUMN IF NOT EXISTS agreement_pdf_key VARCHAR(500)",
+            "ALTER TABLE digital_receipts ADD COLUMN IF NOT EXISTS receipt_pdf_key VARCHAR(500)",
             "ALTER TABLE bookings ADD COLUMN IF NOT EXISTS custom_agreement_text TEXT",
             "ALTER TABLE bookings ADD COLUMN IF NOT EXISTS invoice_items JSONB NOT NULL DEFAULT '[]'::jsonb",
             "ALTER TABLE bookings ADD COLUMN IF NOT EXISTS late_fee_per_day_tzs BIGINT NOT NULL DEFAULT 50000",
@@ -352,6 +379,15 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+
+@app.exception_handler(StorageError)
+async def handle_storage_error(_request: Request, exc: StorageError):
+    logger.error("Storage operation failed: %s", exc)
+    return JSONResponse(
+        status_code=503,
+        content={"detail": "File storage is temporarily unavailable. Please try again."},
+    )
+
 # Defense-in-Depth OWASP Security Middleware (Headers, Rate Limiting, Anti-DDoS, WAF, CSRF)
 app.add_middleware(SecurityDefenseMiddleware)
 
@@ -381,6 +417,42 @@ app.include_router(governance.router)
 app.include_router(locations.router)
 app.include_router(monetization.router)
 app.include_router(support.router)
+
+
+@app.get("/uploads/{file_path:path}")
+async def get_public_upload(file_path: str):
+    parts = file_path.split("/", 1)
+    if len(parts) != 2:
+        return JSONResponse(status_code=404, content={"detail": "File not found"})
+    category, filename = parts
+    purpose_by_category: dict[str, StoragePurpose] = {
+        "vehicles": "vehicle_image",
+        "avatars": "avatar",
+        "chat": "chat_attachment",
+    }
+    purpose = purpose_by_category.get(category)
+    if (
+        not purpose
+        or not filename
+        or "/" in filename
+        or "\\" in filename
+        or filename in (".", "..")
+    ):
+        return JSONResponse(status_code=404, content={"detail": "File not found"})
+    key = f"uploads/{file_path}"
+    try:
+        content = await storage_service.get(key, purpose)
+    except FileNotFoundError:
+        return JSONResponse(status_code=404, content={"detail": "File not found"})
+    return Response(
+        content=content,
+        media_type=mimetypes.guess_type(filename)[0] or "application/octet-stream",
+        headers={
+            "Cache-Control": "public, max-age=3600",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
+
 
 Path("/app/uploads/vehicles").mkdir(parents=True, exist_ok=True)
 Path("/app/uploads/avatars").mkdir(parents=True, exist_ok=True)

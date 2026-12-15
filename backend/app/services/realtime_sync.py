@@ -9,6 +9,7 @@ even when Redis is restarting or in single-process dev mode.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 from collections import defaultdict
 from collections.abc import AsyncGenerator
@@ -22,10 +23,17 @@ from app.database import redis_client
 
 ADMIN_CHANNEL = "rovanta:rt:admin"
 USER_CHANNEL_PREFIX = "rovanta:rt:user:"
+VERIFICATION_CHANNEL_PREFIX = "rovanta:rt:verification:"
 
 # In-process fallback subscribers (used when Redis Pub/Sub is unavailable or for instant local delivery)
 _local_admin_queues: set[asyncio.Queue[str]] = set()
 _local_user_queues: dict[str, set[asyncio.Queue[str]]] = defaultdict(set)
+_local_verification_queues: dict[str, set[asyncio.Queue[str]]] = defaultdict(set)
+
+
+def _verification_channel(email: str) -> str:
+    digest = hashlib.sha256(email.strip().lower().encode("utf-8")).hexdigest()
+    return f"{VERIFICATION_CHANNEL_PREFIX}{digest}"
 
 
 def _encode_envelope(event: str, data: dict[str, Any]) -> str:
@@ -89,6 +97,35 @@ async def publish_user_event(user_id: str, event: str, data: dict[str, Any]) -> 
 
     if not published_via_redis:
         _fanout_local(_local_user_queues[uid], raw)
+
+
+async def publish_verification_event(email: str, event: str, data: dict[str, Any]) -> None:
+    """Broadcast a real-time verification update to an unauthenticated pending signup tab."""
+    channel = _verification_channel(email)
+    raw = _encode_envelope(event, data)
+    published_via_redis = False
+    try:
+        await redis_client.publish(channel, raw)
+        published_via_redis = True
+    except Exception:
+        published_via_redis = False
+
+    if not published_via_redis:
+        _fanout_local(_local_verification_queues[channel], raw)
+
+
+async def subscribe_verification_stream(
+    email: str,
+    initial_payload: dict[str, Any],
+) -> AsyncGenerator[str, None]:
+    channel = _verification_channel(email)
+    yield _format_sse("verification_state", initial_payload)
+    async for frame in _stream_channel(
+        channel,
+        _local_verification_queues[channel],
+        {"scope": "verification", "email": email.strip().lower()},
+    ):
+        yield frame
 
 
 async def _stream_channel(

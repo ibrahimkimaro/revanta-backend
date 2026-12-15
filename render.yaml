@@ -29,7 +29,11 @@ services:
         value: "true"
       - key: JWT_SECRET
         generateValue: true
+      - key: COOKIE_SECURE
+        value: "true"
       - key: CHAT_SECRET_KEY
+        generateValue: true
+      - key: LIVE_VIEW_SIGNING_SALT
         generateValue: true
       - key: PII_ENCRYPTION_KEY
         generateValue: true
@@ -37,6 +41,20 @@ services:
         sync: false # Set to your Vercel URL, e.g. https://rovanta.vercel.app
       - key: APP_PUBLIC_URL
         sync: false # Set to your Vercel URL, e.g. https://rovanta.vercel.app
+      - key: STORAGE_BACKEND
+        value: r2
+      - key: R2_ACCOUNT_ID
+        sync: false
+      - key: R2_ACCESS_KEY_ID
+        sync: false
+      - key: R2_SECRET_ACCESS_KEY
+        sync: false
+      - key: R2_PUBLIC_BUCKET
+        value: rovanta-public-media
+      - key: R2_PRIVATE_BUCKET
+        value: rovanta-private-files
+      - key: R2_PUBLIC_BASE_URL
+        sync: false
       - key: SMTP_ENABLED
         value: "true"
       - key: SMTP_HOST
@@ -52,6 +70,14 @@ services:
       - key: SMTP_FROM_EMAIL
         sync: false
       - key: SMTP_PASSWORD
+        sync: false
+      - key: SMS_PROVIDER
+        value: africastalking
+      - key: SMS_AFRICAS_TALKING_USERNAME
+        sync: false
+      - key: SMS_AFRICAS_TALKING_API_KEY
+        sync: false
+      - key: SMS_AFRICAS_TALKING_SENDER_ID
         sync: false
       - key: STUN_URLS
         value: stun:stun.relay.metered.ca:80,stun:stun.l.google.com:19302,stun:stun.cloudflare.com:3478

@@ -37,8 +37,20 @@ defmodule RealtimeChatWeb.ChatChannel do
     me = socket.assigns.user_id
 
     case String.split(pair, "_") do
-      [a, b] when a < b and me in [a, b] ->
-        do_join(topic, params, assign(socket, :recipient, if(me == a, do: b, else: a)))
+      [a, b] when a < b ->
+        cond do
+          me in [a, b] ->
+            do_join(topic, params, assign(socket, :recipient, if(me == a, do: b, else: a)))
+
+          socket.assigns.admin ->
+            case Messages.support_recipient(a, b) do
+              nil -> {:error, %{reason: "unauthorized"}}
+              recipient -> do_join(topic, params, assign(socket, :recipient, recipient))
+            end
+
+          true ->
+            {:error, %{reason: "unauthorized"}}
+        end
 
       _ ->
         {:error, %{reason: "unauthorized"}}

@@ -7,7 +7,7 @@ import secrets
 from urllib.parse import quote
 from uuid import UUID
 from pydantic import BaseModel, EmailStr, Field
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response, status
 from fastapi.responses import StreamingResponse
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -40,9 +40,11 @@ from app.services.realtime_sync import (
     publish_admin_event,
     publish_user_event,
     subscribe_user_stream,
+    subscribe_verification_stream,
 )
 from app.schemas import (
     AuthResponse,
+    AccountVerificationChallenge,
     ChangePasswordRequest,
     DeleteAccountRequest,
     LoginRequest,
@@ -52,9 +54,117 @@ from app.schemas import (
     RoleActivateRequest,
     RoleSwitchRequest,
     UserPublic,
+    VerifyAccountRequest,
+    VerifyEmailRequest,
 )
+from app.services.account_verification_service import (
+    account_has_active_otp,
+    issue_account_otp,
+    last_delivery_outcome,
+    verification_challenge,
+    verification_live_token,
+    verification_reopen_state,
+    verify_account_otp,
+)
+from app.services.email_service import email_delivery_ready
+from app.services.email_verification_service import consume_and_verify_email_token
+from app.services.sms_service import sms_delivery_ready
 
 router = APIRouter(prefix="/api/auth", tags=["auth"])
+REMEMBER_COOKIE_NAME = "rovanta_remember"
+REMEMBER_COOKIE_PATH = "/api/auth"
+
+
+def _remember_token_key(raw_token: str) -> str:
+    return f"rovanta:remember:{hashlib.sha256(raw_token.encode('utf-8')).hexdigest()}"
+
+
+async def _clear_remember_cookie(request: Request, response: Response) -> None:
+    raw_token = request.cookies.get(REMEMBER_COOKIE_NAME)
+    if raw_token:
+        await redis_client.delete(_remember_token_key(raw_token))
+    response.delete_cookie(
+        REMEMBER_COOKIE_NAME,
+        path=REMEMBER_COOKIE_PATH,
+        secure=settings.cookie_secure,
+        httponly=True,
+        samesite="lax",
+    )
+
+
+async def _set_remember_cookie(
+    request: Request,
+    response: Response,
+    user: User,
+) -> None:
+    await _clear_remember_cookie(request, response)
+    raw_token = secrets.token_urlsafe(48)
+    ttl = max(60, settings.remember_cookie_ttl_seconds)
+    await redis_client.set(_remember_token_key(raw_token), str(user.id), ex=ttl)
+    response.set_cookie(
+        REMEMBER_COOKIE_NAME,
+        raw_token,
+        max_age=ttl,
+        path=REMEMBER_COOKIE_PATH,
+        secure=settings.cookie_secure,
+        httponly=True,
+        samesite="lax",
+    )
+
+
+async def _touch_remember_cookie(
+    request: Request,
+    response: Response,
+    user: User,
+) -> bool:
+    raw_token = request.cookies.get(REMEMBER_COOKIE_NAME)
+    if not raw_token:
+        return False
+    key = _remember_token_key(raw_token)
+    if await redis_client.get(key) != str(user.id):
+        await _clear_remember_cookie(request, response)
+        return False
+    ttl = max(60, settings.remember_cookie_ttl_seconds)
+    await redis_client.expire(key, ttl)
+    response.set_cookie(
+        REMEMBER_COOKIE_NAME,
+        raw_token,
+        max_age=ttl,
+        path=REMEMBER_COOKIE_PATH,
+        secure=settings.cookie_secure,
+        httponly=True,
+        samesite="lax",
+    )
+    return True
+
+
+async def _optional_current_user(
+    authorization: str | None = Header(default=None),
+    db: AsyncSession = Depends(get_db),
+) -> User | None:
+    if not authorization or not authorization.lower().startswith("bearer "):
+        return None
+    token = authorization.split(" ", 1)[1].strip()
+    if not token:
+        return None
+    try:
+        return await get_user_from_token_str(token, db)
+    except HTTPException:
+        return None
+
+
+async def _user_from_remember_cookie(request: Request, db: AsyncSession) -> User | None:
+    raw_token = request.cookies.get(REMEMBER_COOKIE_NAME)
+    if not raw_token:
+        return None
+    user_id = await redis_client.get(_remember_token_key(raw_token))
+    if not user_id:
+        return None
+    try:
+        parsed_id = UUID(user_id)
+    except ValueError:
+        return None
+    return (await db.execute(select(User).where(User.id == parsed_id))).scalar_one_or_none()
 
 
 def _effective_roles(user: User) -> list[str]:
@@ -80,10 +190,72 @@ def _make_username(full_name: str, email: str) -> str:
     return f"{base}_{secrets.token_hex(2)}"
 
 
-@router.post("/register", response_model=AuthResponse, status_code=status.HTTP_201_CREATED)
-async def register(payload: RegisterRequest, db: AsyncSession = Depends(get_db)):
+async def _issue_verified_session(
+    user: User,
+    request: Request,
+    response: Response,
+    remember_me: bool,
+) -> AuthResponse:
+    access_token, _sid, exp = await create_session_token(user)
+    if remember_me:
+        await _set_remember_cookie(request, response, user)
+    else:
+        await _clear_remember_cookie(request, response)
+
+    fire_and_forget_email(
+        to_email=user.email,
+        subject="Welcome to Rovanta · Your Account is Ready",
+        headline=f"Welcome to ROVANTA, {user.full_name}!",
+        badge="Account Verified",
+        body_lines=[
+            "Your ROVANTA account has been verified successfully.",
+            "You can now sign in to manage rentals, driver bookings, payments, digital agreements, and receipts.",
+        ],
+        cta_label="Open ROVANTA",
+        cta_url=f"{settings.app_public_url.rstrip('/')}/auth",
+    )
+    return AuthResponse(
+        access_token=access_token,
+        chat_token=generate_chat_token(user),
+        session_timeout_seconds=session_ttl_seconds(),
+        expires_at=exp,
+        user=_serialize_user_public(user),
+    )
+
+
+@router.get("/verification-options")
+async def account_verification_options():
+    return {
+        "email_available": email_delivery_ready(),
+        "phone_available": sms_delivery_ready(),
+    }
+
+
+@router.post(
+    "/register",
+    response_model=AccountVerificationChallenge,
+    status_code=status.HTTP_202_ACCEPTED,
+)
+async def register(
+    payload: RegisterRequest,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+):
+    if payload.verification_channel == "phone" and not payload.phone:
+        raise HTTPException(status_code=422, detail="A phone number is required for phone verification.")
+
+    client_ip = request.client.host if request.client else "unknown"
+    ip_key = f"rovanta:register:rate:{hashlib.sha256(client_ip.encode()).hexdigest()}"
+    if not await redis_client.set(ip_key, "1", ex=60, nx=True):
+        raise HTTPException(status_code=429, detail="Please wait a minute before creating another account.")
+
     existing = (await db.execute(select(User).where(User.email == payload.email.lower()))).scalar_one_or_none()
     if existing:
+        if not existing.account_verified:
+            raise HTTPException(
+                status_code=409,
+                detail="This account is awaiting verification. If the 15-minute window expired, contact customer support.",
+            )
         raise HTTPException(status_code=400, detail="An account with this email already exists")
 
     now = datetime.now(timezone.utc)
@@ -109,6 +281,8 @@ async def register(payload: RegisterRequest, db: AsyncSession = Depends(get_db))
 
     user = User(
         email=payload.email.lower(),
+        account_verified=False,
+        account_verification_channel=payload.verification_channel,
         username=_make_username(payload.full_name, payload.email),
         full_name=payload.full_name.strip(),
         password_hash=hash_password(payload.password),
@@ -128,6 +302,7 @@ async def register(payload: RegisterRequest, db: AsyncSession = Depends(get_db))
     db.add(user)
     await db.flush()
     db.add(Profile(user_id=user.id, bio=f"ROVANTA {payload.account_type} member"))
+    delivery = await issue_account_otp(user, db=db)
     await db.commit()
     await db.refresh(user)
 
@@ -143,67 +318,136 @@ async def register(payload: RegisterRequest, db: AsyncSession = Depends(get_db))
         },
     )
 
-    access_token, _sid, exp = await create_session_token(user)
-    role_badge = (
-        "Owner Studio"
-        if user.account_type == "business"
-        else "Professional Driver"
-        if user.account_type == "driver"
-        else "Renter Portal"
-    )
-    role_label = (
-        "Vehicle Owner / Fleet"
-        if user.account_type == "business"
-        else "Professional Driver (Verification Required)"
-        if user.account_type == "driver"
-        else "Verified Customer / Renter"
-    )
-    fire_and_forget_email(
-        to_email=user.email,
-        subject="Welcome to Rovanta · Your Account is Ready",
-        headline=f"Welcome to ROVANTA, {user.full_name}!",
-        badge=role_badge,
-        body_lines=[
-            "Your ROVANTA Mobility Tanzania account has been created successfully.",
-            "Sign in anytime to manage verified rentals, professional driver bookings, direct payments, digital agreements, and official receipts.",
-        ],
-        details=[
-            ("Account Type", role_label),
-            ("City", user.city or "Dar es Salaam"),
-            ("Session Security", "5-minute automatic idle timeout enabled"),
-        ],
-        cta_label="Open ROVANTA",
-        cta_url=f"{settings.app_public_url}/auth",
-    )
-    return AuthResponse(
-        access_token=access_token,
-        chat_token=generate_chat_token(user),
-        session_timeout_seconds=session_ttl_seconds(),
-        expires_at=exp,
-        user=_serialize_user_public(user),
+    return verification_challenge(
+        user, delivery=delivery, code_active=await account_has_active_otp(user.id)
     )
 
 
-@router.post("/login", response_model=AuthResponse)
-async def login(payload: LoginRequest, db: AsyncSession = Depends(get_db)):
+@router.post("/login", response_model=AuthResponse | AccountVerificationChallenge)
+async def login(
+    payload: LoginRequest,
+    request: Request,
+    response: Response,
+    db: AsyncSession = Depends(get_db),
+):
     user = (await db.execute(select(User).where(User.email == payload.email.lower()))).scalar_one_or_none()
     if not user:
         raise HTTPException(status_code=401, detail="Invalid email or password")
     ok, needs_rehash = verify_password_with_upgrade(payload.password, user.password_hash)
     if not ok:
         raise HTTPException(status_code=401, detail="Invalid email or password")
+    if not user.account_verified:
+        delivery = await last_delivery_outcome(user)
+        return verification_challenge(
+            user,
+            delivery=delivery,
+            code_active=await account_has_active_otp(user.id),
+            reopen_state=await verification_reopen_state(user.id),
+        )
     if needs_rehash:
         # Transparently upgrade legacy PBKDF2-SHA256 hash to memory-hard scrypt
         user.password_hash = hash_password(payload.password)
         await db.commit()
 
     access_token, _sid, exp = await create_session_token(user)
+    if payload.remember_me:
+        await _set_remember_cookie(request, response, user)
+    else:
+        await _clear_remember_cookie(request, response)
     return AuthResponse(
         access_token=access_token,
         chat_token=generate_chat_token(user),
         session_timeout_seconds=session_ttl_seconds(),
         expires_at=exp,
         user=_serialize_user_public(user),
+    )
+
+
+@router.post("/verify-account", response_model=AuthResponse)
+async def verify_account(
+    payload: VerifyAccountRequest,
+    request: Request,
+    response: Response,
+    db: AsyncSession = Depends(get_db),
+):
+    user = (
+        await db.execute(select(User).where(User.email == str(payload.email).lower()))
+    ).scalar_one_or_none()
+    if not user or user.account_verified:
+        raise HTTPException(status_code=400, detail="The verification code is invalid or expired.")
+
+    await verify_account_otp(user, payload.code, db)
+    return await _issue_verified_session(user, request, response, payload.remember_me)
+
+
+@router.post("/verify-email", response_model=AuthResponse)
+async def verify_email_link(
+    payload: VerifyEmailRequest,
+    request: Request,
+    response: Response,
+    db: AsyncSession = Depends(get_db),
+):
+    user = await consume_and_verify_email_token(db, payload.token)
+    return await _issue_verified_session(user, request, response, payload.remember_me)
+
+
+class ResendVerificationRequest(BaseModel):
+    email: EmailStr
+
+
+@router.post("/resend-verification", response_model=AccountVerificationChallenge)
+async def resend_account_verification(
+    payload: ResendVerificationRequest,
+    db: AsyncSession = Depends(get_db),
+):
+    user = (
+        await db.execute(select(User).where(User.email == str(payload.email).lower()))
+    ).scalar_one_or_none()
+    if not user or user.account_verified:
+        raise HTTPException(status_code=400, detail="This account does not require verification.")
+    expires_at = user.account_verification_expires_at
+    if expires_at is not None and expires_at.tzinfo is None:
+        expires_at = expires_at.replace(tzinfo=timezone.utc)
+    if not expires_at or expires_at <= datetime.now(timezone.utc):
+        raise HTTPException(
+            status_code=410,
+            detail="Your verification window expired. Contact customer support.",
+        )
+    delivery = await issue_account_otp(user, support_resend=True, db=db)
+    await db.commit()
+    return verification_challenge(
+        user,
+        delivery=delivery,
+        code_active=await account_has_active_otp(user.id),
+        reopen_state=await verification_reopen_state(user.id),
+    )
+
+
+@router.get("/verification-stream")
+async def verification_realtime_stream(
+    email: EmailStr,
+    token: str | None = Query(default=None, min_length=16),
+    db: AsyncSession = Depends(get_db),
+):
+    """Live stream for unauthenticated signup verification screens (unsuspend/code events)."""
+    normalized = str(email).strip().lower()
+    if token and not hmac.compare_digest(token, verification_live_token(normalized)):
+        raise HTTPException(status_code=403, detail="Invalid verification stream token.")
+    user = (await db.execute(select(User).where(User.email == normalized))).scalar_one_or_none()
+    if not user:
+        raise HTTPException(status_code=404, detail="Verification session not found.")
+    if user.account_verified:
+        raise HTTPException(status_code=409, detail="This account is already verified.")
+    snapshot = verification_challenge(
+        user,
+        delivery=await last_delivery_outcome(user),
+        code_active=await account_has_active_otp(user.id),
+        reopen_state=await verification_reopen_state(user.id),
+    )
+    return StreamingResponse(
+        subscribe_verification_stream(normalized, snapshot),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
 
 
@@ -241,10 +485,30 @@ async def create_realtime_ticket(
 
 
 @router.post("/refresh", response_model=AuthResponse)
-async def refresh_session(current_user: User = Depends(get_current_user)):
-    """Extend active user session by another 5 minutes (only called on real user activity)."""
+async def refresh_session(
+    request: Request,
+    response: Response,
+    db: AsyncSession = Depends(get_db),
+    current_user: User | None = Depends(_optional_current_user),
+):
+    """Refresh active sessions, restoring remembered sessions from a rotating HTTP-only cookie."""
+    remembered_user = False
+    if current_user is None:
+        current_user = await _user_from_remember_cookie(request, db)
+        remembered_user = current_user is not None
+    elif request.cookies.get(REMEMBER_COOKIE_NAME):
+        stored_user_id = await redis_client.get(
+            _remember_token_key(request.cookies[REMEMBER_COOKIE_NAME])
+        )
+        remembered_user = stored_user_id == str(current_user.id)
+    if current_user is None or not current_user.account_verified:
+        await _clear_remember_cookie(request, response)
+        raise HTTPException(status_code=401, detail="A valid remembered session is not available.")
+
     existing_sid = getattr(current_user, "_session_sid", None)
     access_token, _sid, exp = await create_session_token(current_user, existing_sid=existing_sid)
+    if remembered_user:
+        await _touch_remember_cookie(request, response, current_user)
     return AuthResponse(
         access_token=access_token,
         chat_token=generate_chat_token(current_user),
@@ -255,9 +519,15 @@ async def refresh_session(current_user: User = Depends(get_current_user)):
 
 
 @router.post("/logout")
-async def logout_session(current_user: User = Depends(get_current_user)):
+async def logout_session(
+    request: Request,
+    response: Response,
+    current_user: User | None = Depends(_optional_current_user),
+):
     """Immediately revoke server-side Redis session so cached tokens stop working."""
-    await revoke_session_sid(getattr(current_user, "_session_sid", None))
+    if current_user:
+        await revoke_session_sid(getattr(current_user, "_session_sid", None))
+    await _clear_remember_cookie(request, response)
     return {"status": "signed_out"}
 
 

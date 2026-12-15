@@ -1,11 +1,15 @@
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
+import hashlib
+import hmac
+import json
+import secrets
 from uuid import UUID
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import case, delete, desc, func, or_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -17,6 +21,7 @@ from app.models import (
     AuditLog,
     Booking,
     DriverBooking,
+    DeliveryLog,
     Notification,
     OwnerPaymentProfile,
     PlatformSetting,
@@ -32,9 +37,31 @@ from app.security import (
     validate_ephemeral_ticket,
 )
 from app.services.email_service import fire_and_forget_email
+from app.services.email_service import email_delivery_ready, send_email_async
+from app.services.account_verification_service import (
+    account_has_active_otp,
+    account_otp_status,
+    clear_account_otp_code,
+    get_active_account_otp_code,
+    get_active_account_otp_display,
+    issue_account_otp,
+    last_delivery_outcome,
+    reopen_account_verification_window,
+    verification_challenge,
+    verification_destination,
+    verification_reopen_state,
+    verify_stored_otp,
+)
+from app.services.sms_service import normalize_tanzanian_phone, send_sms_async, sms_delivery_ready
+from app.services.vehicle_categories import (
+    DEFAULT_VEHICLE_CATEGORIES,
+    normalize_vehicle_categories,
+)
+from app.services.delivery_audit import mask_destination
 from app.services.realtime_sync import (
     publish_admin_event,
     publish_user_event,
+    publish_verification_event,
     subscribe_admin_stream,
 )
 
@@ -48,6 +75,7 @@ DEFAULT_SETTINGS = {
     "min_deposit_tzs": 250000,
     "auto_lock_expired_compliance": True,
     "maintenance_mode": False,
+    "vehicle_categories": [dict(c) for c in DEFAULT_VEHICLE_CATEGORIES],
 }
 
 
@@ -113,6 +141,66 @@ class AdminUserUpdate(BaseModel):
     driving_licence_no: str | None = None
     residential_address: str | None = None
     account_type: str | None = Field(default=None, pattern="^(individual|business|driver)$")
+    reopen_account_verification: bool = False
+
+
+class AdminEmailTestRequest(BaseModel):
+    user_id: UUID
+
+
+class AdminAccountOtpRequest(BaseModel):
+    channel: str | None = Field(default=None, pattern="^(email|phone)$")
+
+
+class AdminOtpTestRequest(BaseModel):
+    channel: str = Field(pattern="^(email|phone)$")
+    destination: str = Field(min_length=3, max_length=254)
+
+
+class AdminOtpTestVerifyRequest(BaseModel):
+    code: str = Field(pattern=r"^\d{6}$")
+
+
+ADMIN_TEST_OTP_TTL_SECONDS = 10 * 60
+ADMIN_TEST_OTP_COOLDOWN_SECONDS = 10
+
+
+def _admin_test_otp_key(admin_id: UUID) -> str:
+    return f"rovanta:admin-otp-test:{admin_id}"
+
+
+def _admin_test_otp_hash(admin_id: UUID, code: str) -> str:
+    return hmac.new(
+        settings.jwt_secret.encode("utf-8"),
+        f"admin-otp-test:{admin_id}:{code}".encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+
+
+def _admin_test_otp_code_key(admin_id: UUID) -> str:
+    return f"rovanta:admin-otp-test-code:{admin_id}"
+
+
+async def _admin_test_otp_display(admin_id: UUID) -> dict | None:
+    try:
+        raw = await redis_client.get(_admin_test_otp_code_key(admin_id))
+    except Exception:
+        return None
+    if not raw:
+        return None
+    try:
+        data = json.loads(raw)
+    except (TypeError, ValueError):
+        return None
+    code = str(data.get("code") or "")
+    if not code:
+        return None
+    return {
+        "code": code,
+        "channel": str(data.get("channel") or ""),
+        "recipient_masked": str(data.get("recipient_masked") or ""),
+        "expires_at": data.get("expires_at"),
+    }
 
 
 def _serialize_admin_user(
@@ -123,6 +211,14 @@ def _serialize_admin_user(
     return {
         "id": str(u.id),
         "email": u.email,
+        "account_verified": u.account_verified,
+        "account_status": "ACTIVE" if u.account_verified else "SUSPENDED",
+        "account_verification_channel": u.account_verification_channel,
+        "account_verification_expires_at": (
+            u.account_verification_expires_at.isoformat()
+            if u.account_verification_expires_at
+            else None
+        ),
         "username": u.username,
         "full_name": u.full_name,
         "phone": u.phone,
@@ -163,6 +259,13 @@ class AdminDisputeUpdate(BaseModel):
     reason_or_resolution: str = Field(min_length=3, max_length=1000)
 
 
+class VehicleCategoryConfig(BaseModel):
+    id: str = Field(min_length=2, max_length=40)
+    label: str = Field(min_length=2, max_length=80)
+    group: str = Field(pattern="^(Cars & Road|Commercial & Farm|Two & Three-Wheelers|Marine & Water|Aviation & Air)$")
+    desc: str = Field(default="", max_length=160)
+
+
 class PlatformSettingsUpdate(BaseModel):
     individual_commission_pct: float = Field(ge=0, le=40)
     fleet_pro_commission_pct: float = Field(ge=0, le=40)
@@ -171,6 +274,27 @@ class PlatformSettingsUpdate(BaseModel):
     min_deposit_tzs: int = Field(ge=0)
     auto_lock_expired_compliance: bool
     maintenance_mode: bool
+    vehicle_categories: list[VehicleCategoryConfig] = Field(
+        default_factory=lambda: [VehicleCategoryConfig(**c) for c in DEFAULT_VEHICLE_CATEGORIES],
+        min_length=1,
+        max_length=80,
+    )
+
+    @field_validator("vehicle_categories")
+    @classmethod
+    def _validate_vehicle_categories(cls, value: list[VehicleCategoryConfig]) -> list[VehicleCategoryConfig]:
+        cleaned = normalize_vehicle_categories([c.model_dump() for c in value])
+        if not cleaned:
+            raise ValueError("At least one vehicle category is required.")
+        seen: set[str] = set()
+        result: list[VehicleCategoryConfig] = []
+        for item in cleaned:
+            key = item["id"].casefold()
+            if key in seen:
+                raise ValueError("Vehicle category IDs must be unique.")
+            seen.add(key)
+            result.append(VehicleCategoryConfig(**item))
+        return result
 
 
 @router.get("/overview")
@@ -185,7 +309,11 @@ async def admin_overview(
         await db.execute(select(func.count(User.id)).where(User.verification_status == "PENDING_REVIEW"))
     ).scalar_one() or 0
     users_suspended = (
-        await db.execute(select(func.count(User.id)).where(User.verification_status == "SUSPENDED"))
+        await db.execute(
+            select(func.count(User.id)).where(
+                or_(User.account_verified.is_(False), User.verification_status == "SUSPENDED")
+            )
+        )
     ).scalar_one() or 0
     business_accounts = (
         await db.execute(select(func.count(User.id)).where(User.account_type == "business"))
@@ -605,7 +733,14 @@ async def admin_list_users(
         desc(User.created_at),
     )
     if status_filter and status_filter != "ALL":
-        stmt = stmt.where(User.verification_status == status_filter)
+        if status_filter == "SUSPENDED":
+            stmt = stmt.where(
+                or_(User.account_verified.is_(False), User.verification_status == "SUSPENDED")
+            )
+        elif status_filter == "ACTIVE":
+            stmt = stmt.where(User.account_verified.is_(True))
+        else:
+            stmt = stmt.where(User.account_verified.is_(True), User.verification_status == status_filter)
     if account_type and account_type != "ALL":
         if account_type == "admin":
             stmt = stmt.where(User.is_admin.is_(True))
@@ -685,6 +820,47 @@ async def admin_update_user(
         user.kyc_review_note = payload.reason.strip() or None
         user.kyc_reviewed_at = now
         changes.append("updated KYC review note")
+
+    # Customer support / admin approval also lifts an account-verification suspension
+    reopened_window = False
+    if payload.verification_status == "VERIFIED" and not user.account_verified:
+        user.account_verified = True
+        user.account_verification_expires_at = None
+        try:
+            await redis_client.delete(f"rovanta:account-verification:otp:{user.id}")
+        except Exception:
+            pass
+        await clear_account_otp_code(user.id)
+        changes.append("account verification completed by admin")
+    elif payload.reopen_account_verification and not user.account_verified:
+        expires_at = await reopen_account_verification_window(user, db)
+        reopened_window = True
+        delivery_accepted = False
+        try:
+            delivery = await issue_account_otp(user, db=db)
+            delivery_accepted = delivery.accepted
+        except Exception:
+            delivery_accepted = False
+        changes.append(
+            f"account verification unsuspended; fresh 2-minute window opened until {expires_at.isoformat()}"
+            + ("; new verification code sent" if delivery_accepted else "; new verification code pending delivery")
+        )
+        db.add(
+            Notification(
+                user_id=user.id,
+                kind="account_verification_reopened",
+                title="Account Unsuspended — Enter Your Verification Code",
+                body=(
+                    "Customer support unsuspended your account verification and opened a fresh 2-minute window. "
+                    + (
+                        "A new verification code is ready — enter it to activate your account."
+                        if delivery_accepted
+                        else "Request a new verification code on the sign-in screen to activate your account."
+                    )
+                ),
+                link="/auth",
+            )
+        )
 
     if payload.is_admin is not None and payload.is_admin != user.is_admin:
         if user.id == admin.id and not payload.is_admin:
@@ -805,10 +981,12 @@ async def admin_update_user(
     # Real-time sync to both the affected user's open browser tabs and all connected Admin Panels!
     await publish_user_event(
         str(user.id),
-        "kyc_status_changed",
+        "account_verification_reopened" if reopened_window else "kyc_status_changed",
         {
             "verification_status": user.verification_status,
             "previous_status": old_status,
+            "account_verified": user.account_verified,
+            "account_verification_expires_at": serialized["account_verification_expires_at"],
             "kyc_review_note": user.kyc_review_note,
             "kyc_reviewed_at": user.kyc_reviewed_at.isoformat() if user.kyc_reviewed_at else None,
             "reviewed_by": admin.full_name,
@@ -824,6 +1002,19 @@ async def admin_update_user(
             "status_changed": status_changed,
         },
     )
+    if not user.account_verified:
+        live_challenge = verification_challenge(
+            user,
+            delivery=await last_delivery_outcome(user),
+            code_active=await account_has_active_otp(user.id),
+            reopen_state=await verification_reopen_state(user.id),
+        )
+        if reopened_window:
+            await publish_verification_event(
+                user.email, "account_verification_reopened", live_challenge
+            )
+        else:
+            await publish_verification_event(user.email, "verification_updated", live_challenge)
 
     if status_changed and user.verification_status in ("VERIFIED", "REJECTED", "SUSPENDED"):
         fire_and_forget_email(
@@ -1152,7 +1343,7 @@ async def admin_update_settings(
         action="PLATFORM_SETTINGS_UPDATED",
         entity_type="settings",
         entity_id="governance",
-        summary=f"Updated commissions ({data['individual_commission_pct']}%/{data['fleet_pro_commission_pct']}%/{data['enterprise_commission_pct']}%) & e-Fine window ({data['efine_reconciliation_days']}d)",
+        summary=f"Updated commissions ({data['individual_commission_pct']}%/{data['fleet_pro_commission_pct']}%/{data['enterprise_commission_pct']}%), e-Fine window ({data['efine_reconciliation_days']}d) & {len(data['vehicle_categories'])} vehicle category(ies)",
         meta=data,
     )
     await db.commit()
@@ -1229,3 +1420,359 @@ async def admin_audit_logs(
         }
         for l in rows
     ]
+
+
+@router.get("/email/status")
+async def admin_email_status(_admin: User = Depends(require_admin)):
+    return {
+        "email": {
+            "enabled": settings.smtp_enabled,
+            "ready": email_delivery_ready(),
+            "host": settings.smtp_host,
+            "from": settings.smtp_from_email or settings.smtp_username or None,
+        },
+        "sms": {
+            "provider": settings.sms_provider or None,
+            "ready": sms_delivery_ready(),
+        },
+    }
+
+
+@router.get("/email/deliveries")
+async def admin_delivery_logs(
+    limit: int = Query(default=100, ge=1, le=500),
+    db: AsyncSession = Depends(get_db),
+    _admin: User = Depends(require_admin),
+):
+    rows = (
+        await db.execute(select(DeliveryLog).order_by(desc(DeliveryLog.created_at)).limit(limit))
+    ).scalars().all()
+    admin_test_display = await _admin_test_otp_display(_admin.id)
+    account_display_cache: dict[str, dict | None] = {}
+    result = []
+    for row in rows:
+        otp_code = None
+        otp_expires_at = None
+        ref = row.otp_ref or ""
+        if ref.startswith("account:"):
+            if ref not in account_display_cache:
+                try:
+                    account_display_cache[ref] = await get_active_account_otp_display(
+                        UUID(ref.split(":", 1)[1])
+                    )
+                except (ValueError, TypeError):
+                    account_display_cache[ref] = None
+            display = account_display_cache.get(ref)
+            if display:
+                otp_code = display.get("code")
+                otp_expires_at = display.get("expires_at")
+        elif ref == f"admin:{_admin.id}" and admin_test_display:
+            otp_code = admin_test_display.get("code")
+            otp_expires_at = admin_test_display.get("expires_at")
+        result.append(
+            {
+                "id": str(row.id),
+                "channel": row.channel,
+                "recipient_masked": row.recipient_masked,
+                "purpose": row.purpose,
+                "status": row.status,
+                "failure_code": row.failure_code,
+                "otp_code": otp_code,
+                "otp_expires_at": otp_expires_at,
+                "created_at": row.created_at.isoformat() if row.created_at else None,
+            }
+        )
+    return result
+
+
+@router.post("/email/test")
+async def admin_send_test_email(
+    payload: AdminEmailTestRequest,
+    db: AsyncSession = Depends(get_db),
+    admin: User = Depends(require_admin),
+):
+    target = (await db.execute(select(User).where(User.id == payload.user_id))).scalar_one_or_none()
+    if not target:
+        raise HTTPException(status_code=404, detail="User not found")
+    rate_key = f"rovanta:admin-email-test:{admin.id}"
+    if not await redis_client.set(rate_key, "1", ex=60, nx=True):
+        raise HTTPException(status_code=429, detail="Wait one minute before sending another test email.")
+
+    accepted, error = await send_email_async(
+        to_email=target.email,
+        subject="ROVANTA email delivery test",
+        headline="ROVANTA email test",
+        badge="Delivery Test",
+        body_lines=[
+            f"Hi {target.full_name}, this is a test of ROVANTA's production email delivery.",
+            "No action is required.",
+        ],
+        delivery_kind="admin_test",
+    )
+    failure_code = {
+        "SMTP disabled": "smtp_disabled",
+        "SMTP credentials not configured": "smtp_not_configured",
+        "Synthetic demo email skipped": "synthetic_recipient_skipped",
+    }.get(error, error)
+    await record_audit(
+        db,
+        admin,
+        action="ADMIN_EMAIL_TEST",
+        entity_type="email",
+        entity_id=str(target.id),
+        summary=f"Email test {('accepted' if accepted else 'failed')} for {mask_destination('email', target.email)}",
+        meta={"status": "accepted" if accepted else "failed", "failure_code": failure_code},
+    )
+    await db.commit()
+    return {
+        "accepted": accepted,
+        "recipient_masked": mask_destination("email", target.email),
+        "failure_code": failure_code,
+        "message": (
+            "SMTP accepted the test email; inbox placement is not confirmed."
+            if accepted
+            else "The email provider did not accept the test. Check the delivery log and provider settings."
+        ),
+    }
+
+
+@router.get("/users/{user_id}/account-otp/status")
+async def admin_account_otp_status(
+    user_id: UUID,
+    db: AsyncSession = Depends(get_db),
+    _admin: User = Depends(require_admin),
+):
+    target = (await db.execute(select(User).where(User.id == user_id))).scalar_one_or_none()
+    if not target:
+        raise HTTPException(status_code=404, detail="User not found")
+    expires_at = target.account_verification_expires_at
+    if expires_at is not None and expires_at.tzinfo is None:
+        expires_at = expires_at.replace(tzinfo=timezone.utc)
+    expired = bool(expires_at and expires_at <= datetime.now(timezone.utc))
+    channel = target.account_verification_channel
+    destination = verification_destination(target)
+    status = await account_otp_status(target)
+    return {
+        "account_verified": target.account_verified,
+        "channel": channel,
+        "destination_masked": mask_destination(channel, destination) if destination else "unknown",
+        "expires_at": expires_at.isoformat() if expires_at else None,
+        "expired": expired,
+        **status,
+        "email_ready": email_delivery_ready(),
+        "phone_ready": sms_delivery_ready(),
+        "has_email": bool((target.email or "").strip()),
+        "has_phone": bool((target.phone or "").strip()),
+        "otp_code": await get_active_account_otp_code(target),
+    }
+
+
+@router.post("/users/{user_id}/resend-account-otp")
+async def admin_resend_account_otp(
+    user_id: UUID,
+    payload: AdminAccountOtpRequest | None = None,
+    db: AsyncSession = Depends(get_db),
+    admin: User = Depends(require_admin),
+):
+    target = (await db.execute(select(User).where(User.id == user_id))).scalar_one_or_none()
+    if not target:
+        raise HTTPException(status_code=404, detail="User not found")
+    if target.account_verified:
+        raise HTTPException(status_code=409, detail="This account is already verified.")
+    channel_override = payload.channel if payload else None
+    if channel_override == "phone" and not (target.phone or "").strip():
+        raise HTTPException(
+            status_code=400,
+            detail="This user has no phone number on file. Add a phone number in Users & KYC before sending SMS.",
+        )
+    # Support-triggered resend reopens a fresh 2-minute verification window for expired/suspended accounts
+    delivery = await issue_account_otp(
+        target,
+        support_resend=True,
+        reset_window=True,
+        channel_override=channel_override,
+        db=db,
+    )
+    accepted = delivery.accepted
+    await db.commit()
+    channel = target.account_verification_channel
+    destination = verification_destination(target)
+    await record_audit(
+        db,
+        admin,
+        action="ADMIN_ACCOUNT_OTP_RESEND",
+        entity_type="user",
+        entity_id=str(target.id),
+        summary=f"Account verification {'code' if channel == 'phone' else 'link'} resend {('accepted' if accepted else 'failed')} to {mask_destination(channel, destination)}",
+        meta={
+            "channel": channel,
+            "delivery_accepted": accepted,
+            "delivery_error_code": delivery.error_code,
+            "window_reset": True,
+        },
+    )
+    await db.commit()
+    challenge = verification_challenge(
+        target,
+        delivery=delivery,
+        code_active=await account_has_active_otp(target.id),
+        reopen_state=await verification_reopen_state(target.id),
+    )
+    await publish_verification_event(target.email, "verification_updated", challenge)
+    try:
+        await publish_user_event(
+            str(target.id),
+            "verification_updated",
+            {"account_verification_expires_at": challenge["expires_at"], "code_active": challenge["code_active"]},
+        )
+    except Exception:
+        pass
+    return challenge
+
+
+@router.post("/otp/test")
+async def admin_send_test_otp(
+    payload: AdminOtpTestRequest,
+    db: AsyncSession = Depends(get_db),
+    admin: User = Depends(require_admin),
+):
+    if payload.channel == "email":
+        if not email_delivery_ready():
+            raise HTTPException(
+                status_code=503,
+                detail="Email delivery is not configured. Set SMTP_* environment variables first.",
+            )
+        destination = payload.destination.strip().lower()
+        local, separator, domain = destination.partition("@")
+        if not separator or not local or "." not in domain or domain.startswith(".") or domain.endswith("."):
+            raise HTTPException(status_code=400, detail="Enter a valid email address.")
+    else:
+        if not sms_delivery_ready():
+            raise HTTPException(
+                status_code=503,
+                detail="SMS delivery is not configured. Set Africa's Talking SMS environment variables first.",
+            )
+        try:
+            destination = normalize_tanzanian_phone(payload.destination)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    cooldown_key = f"rovanta:admin-otp-test-cooldown:{admin.id}:{payload.channel}"
+    if not await redis_client.set(
+        cooldown_key, "1", ex=ADMIN_TEST_OTP_COOLDOWN_SECONDS, nx=True
+    ):
+        raise HTTPException(
+            status_code=429,
+            detail="Wait a few seconds before sending another test OTP on this channel.",
+        )
+
+    code = f"{secrets.randbelow(1_000_000):06d}"
+    key = _admin_test_otp_key(admin.id)
+    await redis_client.hset(
+        key,
+        mapping={"code_hash": _admin_test_otp_hash(admin.id, code), "attempts": "0"},
+    )
+    await redis_client.expire(key, ADMIN_TEST_OTP_TTL_SECONDS)
+    masked = mask_destination(payload.channel, destination)
+    display_expires_at = datetime.now(timezone.utc) + timedelta(seconds=ADMIN_TEST_OTP_TTL_SECONDS)
+    await redis_client.set(
+        _admin_test_otp_code_key(admin.id),
+        json.dumps(
+            {
+                "code": code,
+                "channel": payload.channel,
+                "recipient_masked": masked,
+                "expires_at": display_expires_at.isoformat(),
+            }
+        ),
+        ex=ADMIN_TEST_OTP_TTL_SECONDS,
+    )
+
+    if payload.channel == "email":
+        accepted, error = await send_email_async(
+            to_email=destination,
+            subject="ROVANTA test OTP code",
+            headline="ROVANTA OTP delivery test",
+            badge="Admin OTP Test",
+            body_lines=[
+                f"Hi {admin.full_name}, use the 6-digit test code below to confirm end-to-end OTP delivery.",
+                "This code expires in 10 minutes and is only for admin delivery testing.",
+            ],
+            highlight_code=code,
+            highlight_label="Test 6-Digit OTP",
+            delivery_kind="admin_test",
+            otp_ref=f"admin:{admin.id}",
+        )
+    else:
+        accepted, error = await send_sms_async(
+            destination,
+            f"ROVANTA admin test OTP: {code}. Expires in 10 minutes. Never share this code.",
+            purpose="admin_test",
+            otp_ref=f"admin:{admin.id}",
+        )
+
+    failure_code = {
+        "SMTP disabled": "smtp_disabled",
+        "SMTP credentials not configured": "smtp_not_configured",
+        "Synthetic demo email skipped": "synthetic_recipient_skipped",
+    }.get(error, error)
+    await record_audit(
+        db,
+        admin,
+        action="ADMIN_OTP_TEST",
+        entity_type="otp",
+        entity_id=str(admin.id),
+        summary=f"Test OTP {('accepted' if accepted else 'failed')} via {payload.channel} to {masked}",
+        meta={
+            "channel": payload.channel,
+            "status": "accepted" if accepted else "failed",
+            "failure_code": failure_code,
+        },
+    )
+    await db.commit()
+    return {
+        "accepted": accepted,
+        "channel": payload.channel,
+        "destination_masked": masked,
+        "failure_code": failure_code,
+        "expires_in_seconds": ADMIN_TEST_OTP_TTL_SECONDS,
+        "code": code,
+        "otp_expires_at": display_expires_at.isoformat(),
+        "message": (
+            "The provider accepted the test OTP. Enter the received code below to verify end-to-end delivery."
+            if accepted
+            else "The provider did not accept the test OTP. Check the delivery log and channel configuration."
+        ),
+    }
+
+
+@router.post("/otp/test/verify")
+async def admin_verify_test_otp(
+    payload: AdminOtpTestVerifyRequest,
+    db: AsyncSession = Depends(get_db),
+    admin: User = Depends(require_admin),
+):
+    key = _admin_test_otp_key(admin.id)
+    result = await verify_stored_otp(key, _admin_test_otp_hash(admin.id, payload.code))
+    if result == -1:
+        raise HTTPException(
+            status_code=410,
+            detail="Too many incorrect attempts. Send a new test OTP.",
+        )
+    if result != 1:
+        raise HTTPException(status_code=400, detail="The test OTP is incorrect or expired.")
+    try:
+        await redis_client.delete(_admin_test_otp_code_key(admin.id))
+    except Exception:
+        pass
+    await record_audit(
+        db,
+        admin,
+        action="ADMIN_OTP_TEST_VERIFIED",
+        entity_type="otp",
+        entity_id=str(admin.id),
+        summary="Admin test OTP verified end-to-end",
+        meta={},
+    )
+    await db.commit()
+    return {"verified": True, "message": "Test OTP verified successfully."}

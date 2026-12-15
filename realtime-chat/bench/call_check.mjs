@@ -11,14 +11,16 @@ import { execSync } from "node:child_process";
 import { createRequire } from "node:module";
 
 const require = createRequire(import.meta.url);
-const { Socket } = require(process.env.PHOENIX_PATH || "../../home_profio_frontend/node_modules/phoenix");
+const { Socket } = require(process.env.PHOENIX_PATH || "../../frontend/node_modules/phoenix");
 const URL = process.env.CHAT_URL || "ws://localhost:4000/socket";
 const STATUS_URL = URL.replace(/^ws/, "http").replace(/\/socket$/, "/api/status");
 const SECRET = process.env.CHAT_SECRET || "change-me";
 const TURN_SECRET = process.env.TURN_SECRET || "dev-turn-secret-change-me";
 const PAIRS = 50; // 100 users
-const DB_CONTAINER = process.env.DB_CONTAINER || "home-proofolio-db-1";
-const PSQL = `docker --context default exec -i ${DB_CONTAINER} psql -q -U ibrahim_kimaro -d home_proofolio_db`;
+const DB_CONTAINER = process.env.DB_CONTAINER || "rovanta-postgres";
+const PGUSER = process.env.PGUSER || "rovanta";
+const PGDATABASE = process.env.PGDATABASE || "rovanta_db";
+const PSQL = `docker --context default exec -i ${DB_CONTAINER} psql -q -U ${PGUSER} -d ${PGDATABASE}`;
 
 const uid = (n) => `00000000-0000-4000-9000-${String(n).padStart(12, "0")}`;
 const user = (n) => ({ sub: uid(n), name: `Caller ${n}`, username: `calltest_${n}`, admin: false });

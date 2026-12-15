@@ -52,7 +52,7 @@ def get_default_ai_config() -> dict[str, Any]:
         "provider": (settings.ai_provider or "auto").strip().lower(),
         "ollama": {
             "base_url": settings.ollama_base_url or "http://host.docker.internal:11434",
-            "model": settings.ollama_model or "qwen3.5:7b",
+            "model": settings.ollama_model or "qwen2.5:7b",
         },
         "gemini": {
             "api_key": settings.gemini_api_key or "",
@@ -88,7 +88,6 @@ async def load_ai_config(db: AsyncSession) -> dict[str, Any]:
                 sub_val = dict(default[sub])
                 if isinstance(row.value.get(sub), dict):
                     for k, v in row.value[sub].items():
-                        # Keep env API key if DB stored empty string
                         if k == "api_key" and not v and sub_val.get("api_key"):
                             continue
                         sub_val[k] = v
@@ -111,7 +110,6 @@ async def save_ai_config(db: AsyncSession, new_cfg: dict[str, Any], admin_id=Non
         cur = dict(existing.get(sub) or {})
         inc = new_cfg.get(sub) if isinstance(new_cfg.get(sub), dict) else {}
         for k, v in inc.items():
-            # Preserve existing secret if masked placeholder was sent back
             if k == "api_key" and isinstance(v, str) and ("***" in v or v == ""):
                 continue
             cur[k] = v
@@ -132,7 +130,7 @@ async def save_ai_config(db: AsyncSession, new_cfg: dict[str, Any], admin_id=Non
 
 def mask_ai_config(cfg: dict[str, Any]) -> dict[str, Any]:
     """Return config safe for Admin UI (never sends raw API keys back to browser)."""
-    out = {
+    out: dict[str, Any] = {
         "provider": cfg.get("provider", "auto"),
         "limits": dict(cfg.get("limits") or get_default_ai_config()["limits"]),
     }
@@ -147,11 +145,10 @@ def mask_ai_config(cfg: dict[str, Any]) -> dict[str, Any]:
 
 
 async def discover_gemini_models(api_key: str) -> dict[str, Any]:
-    """Return Gemini models enabled for this key, with Google-reported context limits."""
+    """Fetch all generative Gemini models and their official token limits from Google AI API using the configured key."""
     key = (api_key or "").strip()
     if not key:
         return {"ok": False, "error": "Gemini API key is not configured.", "models": []}
-
     url = "https://generativelanguage.googleapis.com/v1beta/models"
     headers = {"x-goog-api-key": key}
     page_token: str | None = None
@@ -171,25 +168,23 @@ async def discover_gemini_models(api_key: str) -> dict[str, Any]:
                     }
                 data = resp.json()
                 for model_data in data.get("models") or []:
+                    methods = model_data.get("supportedGenerationMethods") or []
                     raw_name = str(model_data.get("name") or "")
-                    model_id = raw_name.removeprefix("models/")
-                    if (
-                        "generateContent" not in (model_data.get("supportedGenerationMethods") or [])
-                        or "gemini" not in model_id.lower()
-                    ):
+                    short_name = raw_name.removeprefix("models/")
+                    if "generateContent" not in methods or "gemini" not in short_name.lower():
                         continue
                     discovered.append(
                         {
-                            "id": model_id,
-                            "display_name": model_data.get("displayName") or model_id,
+                            "id": short_name,
+                            "display_name": model_data.get("displayName") or short_name,
                             "description": (model_data.get("description") or "")[:160],
                             "input_token_limit": int(model_data.get("inputTokenLimit") or 0),
                             "output_token_limit": int(model_data.get("outputTokenLimit") or 0),
                             "version": model_data.get("version") or "",
                             "tier": (
                                 "pro"
-                                if "pro" in model_id.lower()
-                                else ("lite" if "lite" in model_id.lower() else "flash")
+                                if "pro" in short_name.lower()
+                                else ("lite" if "lite" in short_name.lower() else "flash")
                             ),
                         }
                     )
@@ -203,7 +198,7 @@ async def discover_gemini_models(api_key: str) -> dict[str, Any]:
 
     discovered.sort(
         key=lambda model_data: (
-            0 if model_data["tier"] == "pro" else 1,
+            0 if "pro" in model_data["id"].lower() else 1,
             0 if "3." in model_data["id"] else (1 if "2.5" in model_data["id"] else 2),
             model_data["id"],
         )
@@ -262,7 +257,7 @@ async def _call_ollama_turn(
         "keep_alive": "15m",
         "options": {
             "temperature": temperature,
-            "num_predict": min(max_tokens, 420),
+            "num_predict": min(max_tokens, 600),
             "num_ctx": 4096,
         },
     }
@@ -278,13 +273,9 @@ async def _call_ollama_turn(
         msg = data.get("message") or {}
         tool_calls = msg.get("tool_calls") or []
         text = clean_ai_text(msg.get("content") or "")
-        prompt_tokens = int(data.get("prompt_eval_count") or 0)
-        completion_tokens = int(data.get("eval_count") or 0)
-        return text, tool_calls, model, {
-            "prompt_tokens": prompt_tokens,
-            "completion_tokens": completion_tokens,
-            "total_tokens": prompt_tokens + completion_tokens,
-        }
+        pt = int(data.get("prompt_eval_count") or 0)
+        ct = int(data.get("eval_count") or 0)
+        return text, tool_calls, model, {"prompt_tokens": pt, "completion_tokens": ct, "total_tokens": pt + ct}
 
 
 async def _call_openai_compat_turn(
@@ -334,14 +325,11 @@ async def _call_openai_compat_turn(
     msg = choices[0].get("message") or {}
     tool_calls = msg.get("tool_calls") or []
     text = clean_ai_text(msg.get("content") or "")
-    usage = data.get("usage") or {}
-    prompt_tokens = int(usage.get("prompt_tokens") or 0)
-    completion_tokens = int(usage.get("completion_tokens") or 0)
-    return text, tool_calls, model, {
-        "prompt_tokens": prompt_tokens,
-        "completion_tokens": completion_tokens,
-        "total_tokens": int(usage.get("total_tokens") or (prompt_tokens + completion_tokens)),
-    }
+    u = data.get("usage") or {}
+    pt = int(u.get("prompt_tokens") or 0)
+    ct = int(u.get("completion_tokens") or 0)
+    tt = int(u.get("total_tokens") or (pt + ct))
+    return text, tool_calls, model, {"prompt_tokens": pt, "completion_tokens": ct, "total_tokens": tt}
 
 
 def _parse_tool_call(tc: dict[str, Any]) -> tuple[str, str, dict[str, Any]]:
@@ -416,7 +404,6 @@ async def _run_provider_agent_loop(
         total_usage["total_tokens"] += step_usage.get("total_tokens", 0)
 
         if tool_calls and enable_tools and step < 2:
-            # Append assistant tool-call turn + execute each DB tool sequentially on the shared session
             assistant_msg: dict[str, Any] = {"role": "assistant", "content": text or "", "tool_calls": tool_calls}
             messages.append(assistant_msg)
             for tc in tool_calls[:4]:
@@ -461,7 +448,7 @@ async def generate_rovanta_reply(
     started = time.perf_counter()
     cfg = await load_ai_config(db)
     limits = cfg.get("limits") or {}
-    budget = max_tokens or int(limits.get("max_tokens_per_reply") or settings.ai_max_tokens)
+    budget = max_tokens or int(limits.get("max_tokens_per_reply") or settings.ai_max_tokens or 1024)
     temperature = float(limits.get("temperature", 0.3))
 
     messages: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]

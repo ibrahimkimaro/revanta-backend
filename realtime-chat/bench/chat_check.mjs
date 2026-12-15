@@ -7,11 +7,14 @@ import { createHmac, randomUUID } from "node:crypto";
 import { execSync } from "node:child_process";
 import { createRequire } from "node:module";
 
-const { Socket } = createRequire(import.meta.url)("../../home_profio_frontend/node_modules/phoenix");
+const { Socket } = createRequire(import.meta.url)("../../frontend/node_modules/phoenix");
 const URL = process.env.CHAT_URL || "ws://localhost:4000/socket";
 const SECRET = process.env.CHAT_SECRET || "change-me";
 const ROOM_USERS = 30;
-const PSQL = "docker --context default exec -i home_proofolio-db-1 psql -q -U ibrahim_kimaro -d home_proofolio_db";
+const DB_CONTAINER = process.env.DB_CONTAINER || "rovanta-postgres";
+const PGUSER = process.env.PGUSER || "rovanta";
+const PGDATABASE = process.env.PGDATABASE || "rovanta_db";
+const PSQL = `docker --context default exec -i ${DB_CONTAINER} psql -q -U ${PGUSER} -d ${PGDATABASE}`;
 
 const uid = (n) => `00000000-0000-4000-8000-${String(n).padStart(12, "0")}`;
 const user = (n, admin = false) => ({ sub: uid(n), name: `Test ${n}`, username: `chattest_${n}`, admin });

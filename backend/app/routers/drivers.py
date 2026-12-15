@@ -27,7 +27,6 @@ from app.routers.admin import require_admin
 from app.routers.uploads import _matches_magic
 from app.services.driver_service import (
     ALLOWED_APPLICATION_STATUSES,
-    PRIVATE_DRIVER_DOCS_DIR,
     calculate_driver_quote,
     estimate_eta_minutes,
     estimate_route_distance_km,
@@ -48,6 +47,7 @@ from app.security import (
 )
 from app.services.email_service import send_email_async
 from app.services.realtime_sync import publish_admin_event, publish_user_event
+from app.services.storage_service import storage_service
 
 router = APIRouter(prefix="/api/drivers", tags=["drivers"])
 
@@ -675,10 +675,14 @@ async def upload_driver_private_document(
     if not _matches_magic(data, ext):
         raise HTTPException(status_code=400, detail="File signature does not match the declared format.")
 
-    PRIVATE_DRIVER_DOCS_DIR.mkdir(parents=True, exist_ok=True)
     stored_name = f"drv_{current_user.id.hex[:8]}_{doc_field}_{secrets.token_hex(10)}{ext}"
     encrypted_bytes = encrypt_file_bytes(data, aad=f"driver_kyc:{doc_field}")
-    (PRIVATE_DRIVER_DOCS_DIR / stored_name).write_bytes(encrypted_bytes)
+    await storage_service.put(
+        f"private_driver_docs/{stored_name}",
+        encrypted_bytes,
+        "application/octet-stream",
+        "driver_verification",
+    )
 
     prof = await _get_or_create_driver_profile(db, current_user)
     if doc_field in DOC_FIELD_ATTR:
@@ -755,19 +759,21 @@ async def download_signed_driver_doc(signed_token: str):
     if not payload:
         raise HTTPException(status_code=403, detail="Signed document link is invalid or has expired")
 
-    safe_name = Path(str(payload["pth"])).name
+    stored_path = str(payload["pth"])
+    safe_name = Path(stored_path).name
     doc_field = str(payload.get("fld") or "")
-    fpath = PRIVATE_DRIVER_DOCS_DIR / safe_name
-    if not fpath.exists():
+    if not stored_path.startswith("private_driver_docs/"):
+        stored_path = f"private_driver_docs/{safe_name}"
+    try:
+        raw = await storage_service.get(stored_path, "driver_verification")
+    except FileNotFoundError:
         raise HTTPException(status_code=404, detail="Stored document file not found")
-
-    raw = fpath.read_bytes()
     try:
         plain = decrypt_file_bytes(raw, aad=f"driver_kyc:{doc_field}")
     except ValueError:
         raise HTTPException(status_code=500, detail="Document integrity verification failed")
 
-    ext = fpath.suffix.lower()
+    ext = Path(safe_name).suffix.lower()
     mime = {
         ".jpg": "image/jpeg",
         ".jpeg": "image/jpeg",

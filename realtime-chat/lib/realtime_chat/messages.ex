@@ -91,6 +91,21 @@ defmodule RealtimeChat.Messages do
 
 
 
+  @doc "The non-staff party of a direct support chat, so an admin observer can route replies to the customer."
+  def support_recipient(a, b) do
+    sql = """
+    SELECT id::text FROM users
+    WHERE id IN ($1::text::uuid, $2::text::uuid)
+    ORDER BY (is_admin OR COALESCE(staff_role, '') IN ('support_agent', 'super_admin', 'compliance_officer')) ASC, id ASC
+    LIMIT 1
+    """
+
+    case Postgrex.query(@db, sql, [a, b]) do
+      {:ok, %{rows: [[id]]}} when is_binary(id) -> id
+      _ -> nil
+    end
+  end
+
   @doc """
   Whether this member may use this conversation. A member who hasn't activated their account yet may message other members without a cap (support is always open); once their 15 minutes after the code are up they
   are suspended: support only. `recipient` is the other person of a 1:1 chat (nil in a group); `cid` lets a resend of an
@@ -100,10 +115,10 @@ defmodule RealtimeChat.Messages do
     sql = """
     SELECT u.otp_pending,
            (u.activation_deadline IS NOT NULL AND u.activation_deadline < now()),
-           CASE WHEN $2::text IS NULL THEN false ELSE COALESCE((SELECT r.is_admin FROM users r WHERE r.id = $2::text::uuid), false) END,
+           CASE WHEN $2::text IS NULL THEN false ELSE COALESCE((SELECT (r.is_admin OR COALESCE(r.staff_role, '') IN ('support_agent', 'super_admin', 'compliance_officer')) FROM users r WHERE r.id = $2::text::uuid), false) END,
            (SELECT count(*) FROM chat_messages m
              WHERE m.author_id = u.id AND m.client_id NOT LIKE 'sys-%'
-               AND (m.recipient_id IS NULL OR NOT COALESCE((SELECT r.is_admin FROM users r WHERE r.id = m.recipient_id), false))),
+               AND (m.recipient_id IS NULL OR NOT COALESCE((SELECT (r.is_admin OR COALESCE(r.staff_role, '') IN ('support_agent', 'super_admin', 'compliance_officer')) FROM users r WHERE r.id = m.recipient_id), false))),
            CASE WHEN $3::text IS NULL THEN false ELSE EXISTS (SELECT 1 FROM chat_messages m WHERE m.author_id = u.id AND m.client_id = $3::text) END
     FROM users u WHERE u.id = $1::text::uuid
     """

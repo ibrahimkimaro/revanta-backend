@@ -10,10 +10,10 @@ from app.models import DriverProfile, Profile, User
 from sqlalchemy import select
 from datetime import datetime, timezone
 from app.services.payment_service import enforce_payment_rate_limit
+from app.services.storage_service import storage_service
 
 router = APIRouter(prefix="/api/uploads", tags=["uploads"])
 
-PRIVATE_EVIDENCE_DIR = Path("/app/private_evidence")
 EVIDENCE_ALLOWED_TYPES = {
     "image/jpeg": ".jpg",
     "image/jpg": ".jpg",
@@ -59,9 +59,13 @@ async def upload_payment_evidence(
             detail="File content does not match the declared image or PDF format.",
         )
 
-    PRIVATE_EVIDENCE_DIR.mkdir(parents=True, exist_ok=True)
-    stored_name = f"ev_{secrets.token_hex(16)}{ext}"
-    (PRIVATE_EVIDENCE_DIR / stored_name).write_bytes(data)
+    stored_name = f"ev_{current_user.id.hex[:8]}_{secrets.token_hex(16)}{ext}"
+    await storage_service.put(
+        f"private_evidence/{stored_name}",
+        data,
+        content_type,
+        "payment_evidence",
+    )
 
     return {
         "evidence_path": stored_name,
@@ -69,9 +73,6 @@ async def upload_payment_evidence(
         "evidence_mime": content_type,
         "evidence_size": len(data),
     }
-
-AVATAR_DIR = Path("/app/uploads/avatars")
-
 
 @router.post("/profile-photo")
 async def upload_profile_photo(
@@ -90,10 +91,10 @@ async def upload_profile_photo(
     if not _matches_magic(data, ext):
         raise HTTPException(status_code=400, detail="File content does not match the declared image format")
 
-    AVATAR_DIR.mkdir(parents=True, exist_ok=True)
     filename = f"avatar_{current_user.username}_{secrets.token_hex(6)}{ext}"
-    (AVATAR_DIR / filename).write_bytes(data)
-    url = f"/uploads/avatars/{filename}"
+    object_key = f"uploads/avatars/{filename}"
+    await storage_service.put(object_key, data, content_type, "avatar")
+    url = storage_service.public_url(object_key, "avatar")
 
     # Persist immediately to User, Profile, and DriverProfile (if any) so photo is never lost
     current_user.avatar_url = url
@@ -113,7 +114,6 @@ async def upload_profile_photo(
     }
 
 
-UPLOAD_DIR = Path("/app/uploads/vehicles")
 ALLOWED_TYPES = {
     "image/jpeg": ".jpg",
     "image/jpg": ".jpg",
@@ -127,27 +127,38 @@ async def upload_vehicle_photo(
     file: UploadFile = File(...),
     current_user: User = Depends(get_current_user),
 ):
-    ext = ALLOWED_TYPES.get((file.content_type or "").lower())
+    content_type = (file.content_type or "").split(";")[0].strip().lower()
+    ext = ALLOWED_TYPES.get(content_type)
     if not ext:
         raise HTTPException(status_code=400, detail="Only JPG, PNG, or WEBP images are supported")
 
     data = await file.read()
-    if len(data) > 8 * 1024 * 1024:
+    if not data or len(data) > 8 * 1024 * 1024:
         raise HTTPException(status_code=400, detail="Image must be smaller than 8 MB")
+    if not _matches_magic(data, ext):
+        raise HTTPException(status_code=400, detail="File content does not match the declared image format")
 
-    UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
     filename = f"{current_user.username}_{secrets.token_hex(6)}{ext}"
-    dest = UPLOAD_DIR / filename
-    dest.write_bytes(data)
+    object_key = f"uploads/vehicles/{filename}"
+    await storage_service.put(object_key, data, content_type, "vehicle_image")
+    url = storage_service.public_url(object_key, "vehicle_image")
 
     return {
         "filename": filename,
-        "url": f"/uploads/vehicles/{filename}",
-        "path": f"/uploads/vehicles/{filename}",
+        "url": url,
+        "path": url,
     }
 
 
-CHAT_UPLOAD_DIR = Path("/app/uploads/chat")
+@router.post("/admin/migrate-local-storage")
+async def migrate_local_storage(
+    current_user: User = Depends(get_current_user),
+):
+    if not current_user.is_admin:
+        raise HTTPException(status_code=403, detail="Only administrators can migrate stored files.")
+    return await storage_service.migrate_local_files()
+
+
 CHAT_ALLOWED_TYPES = {
     "image/jpeg": ".jpg",
     "image/jpg": ".jpg",
@@ -216,11 +227,14 @@ async def upload_chat_file(
     if len(data) > 25 * 1024 * 1024:
         raise HTTPException(status_code=400, detail="File must be smaller than 25 MB")
 
-    CHAT_UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
     # Keep `name` <= 64 chars for Phoenix Messages.attachment/2 validation
     stored_name = f"chat_{secrets.token_hex(12)}{ext}"
-    dest = CHAT_UPLOAD_DIR / stored_name
-    dest.write_bytes(data)
+    await storage_service.put(
+        f"uploads/chat/{stored_name}",
+        data,
+        content_type,
+        "chat_attachment",
+    )
 
     # Register in PostgreSQL `uploads` table so Elixir Phoenix Messages.attachment/2 accepts it!
     await db.execute(
@@ -250,7 +264,7 @@ async def upload_chat_file(
     return {
         "name": stored_name,
         "filename": (file.filename or stored_name)[:200],
-        "url": f"/uploads/chat/{stored_name}",
+        "url": storage_service.public_url(f"uploads/chat/{stored_name}", "chat_attachment"),
         "content_type": content_type,
         "mime": content_type,
         "size": len(data),

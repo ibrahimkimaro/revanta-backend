@@ -5,6 +5,7 @@ import secrets
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi.responses import Response
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -14,11 +15,13 @@ from app.config import settings
 from app.database import get_db
 from app.models import Booking, BookingPayment, DigitalReceipt, Notification, User, Vehicle
 from app.services.email_service import fire_and_forget_email, send_email_async
+from app.services.agreement_pdf_service import build_signed_agreement_pdf
 from app.services.payment_service import (
     ensure_booking_payment,
     normalize_payment_selection,
     record_payment_audit,
 )
+from app.services.storage_service import StorageError, storage_service
 from app.schemas import (
     BookingCreate,
     BookingExtendRequest,
@@ -88,6 +91,7 @@ def _to_booking_out(
         owner_signature_data=b.owner_signature_data,
         renter_signature_data=b.renter_signature_data,
         agreement_hash=b.agreement_hash,
+        agreement_pdf_available=bool(b.agreement_pdf_key),
         custom_agreement_text=b.custom_agreement_text,
         invoice_items=b.invoice_items or [],
         late_fee_per_day_tzs=b.late_fee_per_day_tzs or 50000,
@@ -889,6 +893,21 @@ async def sign_agreement(
     if booking.owner_signed_at and booking.renter_signed_at:
         raw = f"{booking.booking_ref}|{booking.vehicle_id}|{booking.start_date}|{booking.end_date}|{booking.total_amount_tzs}|{booking.custom_agreement_text or ''}|{booking.owner_signed_at.isoformat()}|{booking.renter_signed_at.isoformat()}|{booking.owner_signature_method}|{booking.renter_signature_method}"
         booking.agreement_hash = hashlib.sha256(raw.encode("utf-8")).hexdigest()
+        agreement_key = f"private_agreements/{booking.id}.pdf"
+        try:
+            await storage_service.put(
+                agreement_key,
+                build_signed_agreement_pdf(booking),
+                "application/pdf",
+                "rental_agreement",
+            )
+        except StorageError as exc:
+            await db.rollback()
+            raise HTTPException(
+                status_code=503,
+                detail="Agreement storage is temporarily unavailable; the signature was not recorded. Please retry.",
+            ) from exc
+        booking.agreement_pdf_key = agreement_key
 
     booking.updated_at = now
     counterpart = booking.renter_id if current_user.id == booking.owner_id else booking.owner_id
@@ -909,6 +928,32 @@ async def sign_agreement(
     refreshed = await _load_booking(db, booking.id)
     rtok = await _receipt_token_for(db, booking.id)
     return _to_booking_out(refreshed, current_user.id, rtok)
+
+
+@router.get("/{booking_id}/agreement-file")
+async def download_signed_agreement(
+    booking_id: UUID,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    booking = await _load_booking(db, booking_id)
+    if current_user.id not in (booking.owner_id, booking.renter_id) and not current_user.is_admin:
+        raise HTTPException(status_code=403, detail="Unauthorized to access this rental agreement.")
+    if not booking.agreement_pdf_key:
+        raise HTTPException(status_code=404, detail="Signed agreement PDF is not available.")
+    try:
+        content = await storage_service.get(booking.agreement_pdf_key, "rental_agreement")
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="Signed agreement PDF is missing from storage.") from exc
+    return Response(
+        content=content,
+        media_type="application/pdf",
+        headers={
+            "Cache-Control": "private, no-store, max-age=0",
+            "Content-Disposition": f'attachment; filename="rental-agreement-{booking.booking_ref}.pdf"',
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
 
 
 @router.post("/{booking_id}/extend", response_model=BookingOut)

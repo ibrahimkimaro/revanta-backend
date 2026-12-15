@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from sqlalchemy import desc, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from urllib.parse import quote
 
 from app.models import (
     Booking,
@@ -13,6 +14,7 @@ from app.models import (
     Vehicle,
     VerificationDocument,
 )
+from app.services.vehicle_categories import get_vehicle_categories, match_vehicle_categories
 
 TANZANIA_CITY_HINTS = (
     "dar es salaam",
@@ -50,31 +52,83 @@ async def build_live_rovanta_context(
     # Detect city filter if user mentioned a Tanzanian city
     matched_city = next((c for c in TANZANIA_CITY_HINTS if c in q), None)
 
-    # 1. Live Available Vehicles (public catalog)
+    # Canonical vehicle categories (admin-managed) + category intent detection
+    categories = await get_vehicle_categories(db)
+    matched_categories = match_vehicle_categories(query or "", categories)
+    if categories:
+        cat_catalog = "; ".join(f"{c['id']} ({c['label']}, {c['group']})" for c in categories)
+        lines.append(f"- Canonical vehicle categories (admin-managed): {cat_catalog}")
+    if matched_categories:
+        lines.append(
+            f"- Detected vehicle category intent: {', '.join(matched_categories)} "
+            "(prioritize these categories, then search all other fields such as title, make, model, city)"
+        )
+
+    # 1. Live Available Vehicles (public catalog, category-prioritized)
     try:
-        v_stmt = select(Vehicle).where(Vehicle.is_available.is_(True)).order_by(desc(Vehicle.created_at)).limit(8)
-        if matched_city:
-            v_stmt = (
-                select(Vehicle)
-                .where(Vehicle.is_available.is_(True), Vehicle.city.ilike(f"%{matched_city}%"))
-                .order_by(desc(Vehicle.created_at))
-                .limit(6)
-            )
-        vehicles = (await db.execute(v_stmt)).scalars().all()
+        vehicles: list[Vehicle] = []
+        if matched_categories:
+            vehicles = (
+                await db.execute(
+                    select(Vehicle)
+                    .where(
+                        Vehicle.is_available.is_(True),
+                        Vehicle.category.in_(matched_categories),
+                    )
+                    .order_by(desc(Vehicle.rating_avg), desc(Vehicle.created_at))
+                    .limit(5)
+                )
+            ).scalars().all()
         if not vehicles and matched_city:
             vehicles = (
                 await db.execute(
-                    select(Vehicle).where(Vehicle.is_available.is_(True)).order_by(desc(Vehicle.created_at)).limit(5)
+                    select(Vehicle)
+                    .where(Vehicle.is_available.is_(True), Vehicle.city.ilike(f"%{matched_city}%"))
+                    .order_by(desc(Vehicle.created_at))
+                    .limit(5)
+                )
+            ).scalars().all()
+        if not vehicles:
+            vehicles = (
+                await db.execute(
+                    select(Vehicle)
+                    .where(Vehicle.is_available.is_(True))
+                    .order_by(desc(Vehicle.created_at))
+                    .limit(5)
                 )
             ).scalars().all()
         total_v = (await db.execute(select(func.count(Vehicle.id)).where(Vehicle.is_available.is_(True)))).scalar_one() or 0
         lines.append(f"- Available vehicles on ROVANTA right now: {total_v}")
+        cat_count_rows = (
+            await db.execute(
+                select(Vehicle.category, func.count(Vehicle.id))
+                .where(Vehicle.is_available.is_(True))
+                .group_by(Vehicle.category)
+                .order_by(desc(func.count(Vehicle.id)))
+            )
+        ).all()
+        if cat_count_rows:
+            lines.append(
+                "- Live inventory by category: "
+                + ", ".join(f"{cat}: {cnt}" for cat, cnt in cat_count_rows)
+            )
         for v in vehicles[:5]:
             lines.append(
                 f"  * {v.title} ({v.category}, {v.city}) — TZS {int(v.daily_rate_tzs):,}/day · {v.transmission}, {v.seats} seats"
             )
-        if any(w in q for w in ("car", "vehicle", "rent", "suv", "truck", "bike", "boat", "gari", "kodi", "price", "bei")):
-            quick_links.append({"label": "Browse Vehicles", "href": "/renter" if current_user else "/#fleet"})
+        vehicle_intent_words = (
+            "car", "vehicle", "rent", "suv", "truck", "bike", "boat", "gari", "kodi", "price", "bei",
+            "motorcycle", "motorbike", "motorycle", "pikipiki", "bodaboda", "boda", "scooter", "bicycle",
+            "baiskeli", "bajaji", "tuk", "tractor", "trekta", "lorry", "lori", "van", "bus", "plane",
+            "ndege", "helicopter", "jet", "yacht", "speedboat", "find", "tafuta", "nahitaji",
+        )
+        if matched_categories or any(w in q for w in vehicle_intent_words):
+            href = (
+                f"/explore?category={quote(matched_categories[0])}"
+                if matched_categories
+                else ("/renter" if current_user else "/#fleet")
+            )
+            quick_links.append({"label": "Browse Vehicles", "href": href})
     except Exception:
         pass
 

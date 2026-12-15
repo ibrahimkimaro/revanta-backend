@@ -8,7 +8,10 @@ config :realtime_chat, RealtimeChatWeb.Endpoint,
     layout: false
   ],
   pubsub_server: RealtimeChat.PubSub,
-  live_view: [signing_salt: "ProofolioRealtimeLiveSalt123!"]
+  live_view: [
+    signing_salt:
+      System.get_env("LIVE_VIEW_SIGNING_SALT", "rovanta-development-salt-change-me")
+  ]
 
 config :realtime_chat,
   generators: [timestamp_type: :utc_datetime]

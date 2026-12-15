@@ -6,7 +6,6 @@ import hashlib
 import hmac
 import json
 import math
-from pathlib import Path
 from uuid import UUID
 
 from sqlalchemy import select
@@ -15,8 +14,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.config import settings
 from app.models import AuditLog, DriverProfile, Notification, PlatformSetting, User
 from app.services.email_service import fire_and_forget_email
-
-PRIVATE_DRIVER_DOCS_DIR = Path("/app/private_driver_docs")
 
 DEFAULT_DRIVER_PRICING = {
     "one_way_base_tzs": 25000,

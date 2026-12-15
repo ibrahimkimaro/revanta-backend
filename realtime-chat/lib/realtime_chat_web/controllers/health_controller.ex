@@ -4,7 +4,7 @@ defmodule RealtimeChatWeb.HealthController do
   def index(conn, _params) do
     json(conn, %{
       status: "ok",
-      service: "home_proofolio_elixir_phoenix",
+      service: "rovanta_realtime_chat",
       engine: "Elixir / Phoenix Channels",
       uptime_seconds: :erlang.element(1, :erlang.statistics(:wall_clock)) / 1000
     })

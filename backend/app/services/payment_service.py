@@ -22,6 +22,8 @@ from app.models import (
     OwnerPaymentProfile,
     User,
 )
+from app.services.agreement_pdf_service import build_payment_receipt_pdf
+from app.services.storage_service import storage_service
 
 MOBILE_MONEY_PROVIDERS = ("M-Pesa", "Airtel Money", "Mixx by Yas", "HaloPesa")
 PAYMENT_METHODS = ("MOBILE_MONEY", "CASH")
@@ -471,6 +473,15 @@ async def ensure_digital_receipt(
         )
     ).scalar_one_or_none()
     if existing:
+        if not existing.receipt_pdf_key:
+            receipt_key = f"private_receipts/{existing.id}.pdf"
+            await storage_service.put(
+                receipt_key,
+                build_payment_receipt_pdf(booking, existing),
+                "application/pdf",
+                "payment_receipt",
+            )
+            existing.receipt_pdf_key = receipt_key
         return existing
 
     now = datetime.now(timezone.utc)
@@ -516,4 +527,12 @@ async def ensure_digital_receipt(
         booking.transaction_ref = transaction_reference
     booking.paid_at = payment.confirmed_at or now
     await db.flush()
+    receipt_key = f"private_receipts/{receipt.id}.pdf"
+    await storage_service.put(
+        receipt_key,
+        build_payment_receipt_pdf(booking, receipt),
+        "application/pdf",
+        "payment_receipt",
+    )
+    receipt.receipt_pdf_key = receipt_key
     return receipt

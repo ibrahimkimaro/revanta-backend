@@ -1,18 +1,20 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+import hashlib
+import json
 import secrets
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Query
-from pydantic import BaseModel, Field
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from pydantic import BaseModel, EmailStr, Field
 from sqlalchemy import case, desc, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
-from app.auth import get_current_user
-from app.database import get_db
+from app.auth import generate_chat_token, get_current_user
+from app.database import get_db, redis_client
 from app.models import Booking, Notification, SupportMessage, SupportTicket, User
 from app.routers.admin import record_audit, require_admin
 from app.security import (
@@ -666,3 +668,225 @@ async def list_assigned_customers_for_agent(
         }
         for u in rows
     ]
+
+class LiveSupportSessionRequest(BaseModel):
+    email: EmailStr
+
+
+LIVE_SUPPORT_TOKEN_TTL_SECONDS = 60 * 60
+LIVE_SUPPORT_MARKER_TTL_SECONDS = 24 * 60 * 60
+
+
+def _live_support_topic(user_id: UUID, agent_id: UUID) -> str:
+    pair = sorted([str(user_id), str(agent_id)])
+    return f"direct:{pair[0]}_{pair[1]}"
+
+
+def _live_support_agent_rank(agent: User) -> tuple[int, int, str]:
+    role = effective_staff_role(agent)
+    if role == "support_agent":
+        priority = 0
+    elif agent.is_admin and role == "super_admin":
+        priority = 1
+    elif agent.is_admin:
+        priority = 2
+    else:
+        priority = 3
+    return (priority, int(agent.created_at.timestamp()) if agent.created_at else 0, str(agent.id))
+
+
+async def _resolve_live_support_agent(
+    db: AsyncSession,
+    target: User,
+    *,
+    staff: list[User] | None = None,
+) -> User | None:
+    if staff is None:
+        staff = (
+            await db.execute(
+                select(User).where(
+                    or_(
+                        User.is_admin.is_(True),
+                        User.staff_role.in_(("super_admin", "support_agent", "compliance_officer")),
+                    )
+                )
+            )
+        ).scalars().all()
+    available = [member for member in staff if _is_support_staff(member)]
+    if not available:
+        return None
+    if target.assigned_support_agent_id:
+        assigned = next((member for member in available if member.id == target.assigned_support_agent_id), None)
+        if assigned is not None:
+            return assigned
+    return sorted(available, key=_live_support_agent_rank)[0]
+
+
+@router.post("/live-session")
+async def start_live_support_session(
+    payload: LiveSupportSessionRequest,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+):
+    """Open a scoped realtime chat between a suspended unverified customer and a support agent."""
+    email = str(payload.email).strip().lower()
+    client_ip = request.client.host if request.client else "unknown"
+    rate_key = "rovanta:support:live:rate:" + hashlib.sha256(
+        f"{client_ip}:{email}".encode("utf-8")
+    ).hexdigest()
+    try:
+        count = await redis_client.incr(rate_key)
+        if count == 1:
+            await redis_client.expire(rate_key, 60)
+        if count > 8:
+            raise HTTPException(status_code=429, detail="Too many live support requests. Please wait a minute and try again.")
+    except HTTPException:
+        raise
+    except Exception:
+        pass
+
+    target = (
+        await db.execute(select(User).where(User.email == email))
+    ).scalar_one_or_none()
+    if not target:
+        raise HTTPException(
+            status_code=404,
+            detail="No ROVANTA account was found for that email address. Check the email or contact support via WhatsApp.",
+        )
+    if target.account_verified:
+        raise HTTPException(
+            status_code=400,
+            detail="This account is already verified. Please sign in or use ROVANTA AI for help.",
+        )
+
+    agent = await _resolve_live_support_agent(db, target)
+    if agent is None:
+        raise HTTPException(
+            status_code=503,
+            detail="No customer support agent is available right now. Please use WhatsApp or email support.",
+        )
+
+    now = datetime.now(timezone.utc)
+    expires_at = now + timedelta(seconds=LIVE_SUPPORT_TOKEN_TTL_SECONDS)
+    topic = _live_support_topic(target.id, agent.id)
+    marker = {
+        "user_id": str(target.id),
+        "user_name": target.full_name,
+        "email": target.email,
+        "agent_id": str(agent.id),
+        "agent_name": agent.business_name or agent.full_name,
+        "topic": topic,
+        "requested_at": now.isoformat(),
+    }
+    try:
+        await redis_client.set(
+            f"rovanta:support:live:{target.id}",
+            json.dumps(marker),
+            ex=LIVE_SUPPORT_MARKER_TTL_SECONDS,
+        )
+    except Exception:
+        pass
+
+    await publish_user_event(str(agent.id), "support_live_request", marker)
+    await publish_admin_event(
+        "support_live_request",
+        {
+            "user_id": str(target.id),
+            "user_name": target.full_name,
+            "email": target.email,
+            "agent_id": str(agent.id),
+            "agent_name": agent.business_name or agent.full_name,
+            "topic": topic,
+        },
+    )
+
+    return {
+        "chat_token": generate_chat_token(target, ttl_seconds=LIVE_SUPPORT_TOKEN_TTL_SECONDS),
+        "user_id": str(target.id),
+        "user_name": target.full_name,
+        "email": target.email,
+        "agent_id": str(agent.id),
+        "agent_name": agent.business_name or agent.full_name,
+        "topic": topic,
+        "expires_at": expires_at.isoformat(),
+    }
+
+
+@router.get("/live-sessions")
+async def list_live_support_sessions(
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Suspended/unverified customers that can be paged into a direct realtime support chat."""
+    if not _is_support_staff(current_user):
+        raise HTTPException(status_code=403, detail="Support Agent or Admin clearance required")
+
+    staff = (
+        await db.execute(
+            select(User).where(
+                or_(
+                    User.is_admin.is_(True),
+                    User.staff_role.in_(("super_admin", "support_agent", "compliance_officer")),
+                )
+            )
+        )
+    ).scalars().all()
+    staff = [member for member in staff if _is_support_staff(member)]
+    if not staff:
+        return []
+    default_agent = sorted(staff, key=_live_support_agent_rank)[0]
+
+    suspended_users = (
+        await db.execute(
+            select(User)
+            .where(User.account_verified.is_(False))
+            .order_by(desc(User.created_at))
+            .limit(80)
+        )
+    ).scalars().all()
+
+    staff_by_id = {member.id: member for member in staff}
+    now = datetime.now(timezone.utc)
+    rows: list[dict] = []
+    for target in suspended_users:
+        agent = staff_by_id.get(target.assigned_support_agent_id) or default_agent
+        if not current_user.is_admin and agent.id != current_user.id:
+            continue
+        topic = _live_support_topic(target.id, agent.id)
+        requested_at: str | None = None
+        code_active = True
+        try:
+            raw = await redis_client.get(f"rovanta:support:live:{target.id}")
+            if raw:
+                marker = json.loads(raw)
+                if str(marker.get("agent_id") or "") == str(agent.id):
+                    requested_at = marker.get("requested_at")
+            code_active = bool(await redis_client.exists(f"rovanta:account-verification:otp:{target.id}"))
+        except Exception:
+            pass
+        expiry = target.account_verification_expires_at
+        if expiry is not None and expiry.tzinfo is None:
+            expiry = expiry.replace(tzinfo=timezone.utc)
+        rows.append(
+            {
+                "user_id": str(target.id),
+                "user_name": target.full_name,
+                "email": target.email,
+                "phone": target.phone,
+                "account_type": target.account_type,
+                "account_status": "SUSPENDED",
+                "account_verified": False,
+                "expires_at": expiry.isoformat() if expiry else None,
+                "window_expired": bool(expiry is None or expiry <= now),
+                "window_open": bool(expiry is not None and expiry > now),
+                "code_active": code_active,
+                "agent_id": str(agent.id),
+                "agent_name": agent.business_name or agent.full_name,
+                "topic": topic,
+                "requested_at": requested_at,
+                "requested": bool(requested_at),
+            }
+        )
+    rows.sort(key=lambda row: (0 if row["requested"] else 1, 0 if row["window_open"] else 1, row["user_name"] or ""))
+    return rows
+

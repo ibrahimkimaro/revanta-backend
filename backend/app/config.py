@@ -10,6 +10,8 @@ class Settings(BaseSettings):
     realtime_chat_url: str = "http://localhost:4000"
     cors_origins: str = "http://localhost:3000,http://127.0.0.1:3000"
     session_timeout_seconds: int = 86400  # 24 hours absolute session TTL
+    cookie_secure: bool = False
+    remember_cookie_ttl_seconds: int = 2592000
 
     # Real SMTP Email Configuration (Set SMTP_USERNAME / SMTP_PASSWORD in Render Environment Variables)
     smtp_enabled: bool = True
@@ -22,7 +24,24 @@ class Settings(BaseSettings):
     smtp_password: str = ""
     smtp_from_name: str = "Rovanta"
     smtp_from_email: str = ""
-    app_public_url: str = "https://localhost"
+    app_public_url: str = "http://localhost:3000"
+
+    # Account verification SMS (Africa's Talking)
+    sms_provider: str = ""
+    sms_africas_talking_username: str = ""
+    sms_africas_talking_api_key: str = ""
+    sms_africas_talking_sender_id: str = ""
+    sms_africas_talking_base_url: str = "https://api.africastalking.com"
+
+    # File storage uses local disk for development and Cloudflare R2 in production.
+    storage_backend: str = "local"
+    storage_local_root: str = "/app"
+    r2_account_id: str = ""
+    r2_access_key_id: str = ""
+    r2_secret_access_key: str = ""
+    r2_public_bucket: str = "rovanta-public-media"
+    r2_private_bucket: str = "rovanta-private-files"
+    r2_public_base_url: str = ""
 
     # ROVANTA Multi-Provider AI Engine (auto | ollama | huggingface | gemini)
     ai_provider: str = "auto"

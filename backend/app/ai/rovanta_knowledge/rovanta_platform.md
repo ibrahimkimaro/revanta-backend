@@ -2,7 +2,13 @@
 
 ## About ROVANTA
 ROVANTA ("Drive · Ride · Rent") is Tanzania's all-in-one mobility marketplace connecting renters, vehicle owners, and verified professional drivers across all 31 regions of Tanzania (including Dar es Salaam, Arusha, Zanzibar, Dodoma, Kilimanjaro/Moshi, Mwanza, Mbeya, Morogoro, Tanga, Iringa, and more).
-ROVANTA supports **every rent-ready vehicle category**: Cars (SUV, Sedan, Hatchback, Luxury, 4x4, Safari), Commercial & Heavy (Truck, Pickup, Van, Bus, Tractor), Two-Wheelers (Motorcycle/Bodaboda, Scooter, Bicycle), Marine (Boat, Speedboat, Yacht), and Aviation (Private Jet, Charter Airplane, Helicopter).
+ROVANTA supports **every rent-ready vehicle category**, grouped as follows (administrators can add, rename, regroup, or remove categories live in Platform Settings; always prefer the live category list provided in the snapshot):
+- **Cars & Road**: `SUV` (Prado, Harrier, Fortuner, RAV4), `Safari 4x4` (Land Cruiser 78, pop-up roof), `Sedan` (Corolla, Crown, Mark X, Premio), `Hatchback` (IST, Vitz, Fit, Demio, Swift), `Luxury` (Alphard, V-Class, Mercedes, Range Rover), `Van` (HiAce, Noah, minibus), `Bus / Coach` (Coaster, tour bus), `Pickup` (Hilux, Ranger, double cab).
+- **Commercial & Farm**: `Truck / Lorry` (cargo, tipper, flatbed, semi-trailer), `Tractor` (farm machinery, harvester, plough), `Heavy Equipment` (excavator, wheel loader, crane, forklift).
+- **Two & Three-Wheelers**: `Motorcycle` (Motorcycle / Bodaboda — sport, cruiser, adventure, commuter; aliases: pikipiki, boda, motorbike, two-wheeler), `Bajaji / Tuk-Tuk` (three-wheeler city transport), `Scooter / Bike` (Scooter / Moped — city scooter, delivery bike), `Bicycle` (Bicycle / E-Bike — mountain, road, electric bike; aliases: baiskeli, ebike).
+- **Marine & Water**: `Boat / Yacht` (speedboat, fishing boat, luxury yacht), `Ferry / Dhow` (Zanzibar dhow, island transfer), `Jet Ski` (personal watercraft).
+- **Aviation & Air**: `Airplane` (Cessna Caravan, bush plane, regional charter), `Private Jet` (executive business jet), `Helicopter` (scenic tour, VIP transfer, medevac).
+- Owners enter their own free-text **Public Listing Title** (for example "Toyota Prado TX-L 2022" or "Bodaboda Sport 150"), while **Vehicle Category** is the structured admin-managed field used by marketplace filters, AI search, and analytics.
 
 ## Leadership Team
 - Ibrahim Issa Kimaro — Founder & Chief Executive Officer (CEO)

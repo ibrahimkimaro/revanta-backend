@@ -4,13 +4,18 @@ import secrets
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from sqlalchemy import func, or_, select
+from sqlalchemy import case, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.auth import get_current_user, get_optional_user
 from app.database import get_db, redis_client
 from app.services.monetization_service import get_user_effective_entitlements
+from app.services.vehicle_categories import (
+    VEHICLE_CATEGORY_GROUPS,
+    get_vehicle_categories,
+    match_vehicle_categories,
+)
 from app.models import Booking, User, Vehicle, VehicleAddon
 from app.schemas import VehicleCreate, VehicleOut, VehicleUpdate
 
@@ -156,11 +161,7 @@ async def list_vehicles(
     db: AsyncSession = Depends(get_db),
     current_user: User | None = Depends(get_optional_user),
 ):
-    stmt = (
-        select(Vehicle)
-        .options(selectinload(Vehicle.owner), selectinload(Vehicle.addons))
-        .order_by(Vehicle.rating_avg.desc(), Vehicle.created_at.desc())
-    )
+    stmt = select(Vehicle).options(selectinload(Vehicle.owner), selectinload(Vehicle.addons))
 
     if mine:
         if not current_user:
@@ -181,17 +182,30 @@ async def list_vehicles(
         stmt = stmt.where(Vehicle.cross_border_allowed.is_(True))
     if max_price_tzs:
         stmt = stmt.where(Vehicle.daily_rate_tzs <= max_price_tzs)
+    matched_categories: list[str] = []
     if q:
         pattern = f"%{q.strip()}%"
-        stmt = stmt.where(
-            or_(
-                Vehicle.title.ilike(pattern),
-                Vehicle.make.ilike(pattern),
-                Vehicle.model.ilike(pattern),
-                Vehicle.city.ilike(pattern),
-                Vehicle.category.ilike(pattern),
-            )
+        matched_categories = match_vehicle_categories(q, await get_vehicle_categories(db))
+        text_match = or_(
+            Vehicle.title.ilike(pattern),
+            Vehicle.make.ilike(pattern),
+            Vehicle.model.ilike(pattern),
+            Vehicle.city.ilike(pattern),
+            Vehicle.category.ilike(pattern),
         )
+        if matched_categories:
+            stmt = stmt.where(or_(Vehicle.category.in_(matched_categories), text_match))
+        else:
+            stmt = stmt.where(text_match)
+
+    if matched_categories:
+        stmt = stmt.order_by(
+            case((Vehicle.category.in_(matched_categories), 0), else_=1),
+            Vehicle.rating_avg.desc(),
+            Vehicle.created_at.desc(),
+        )
+    else:
+        stmt = stmt.order_by(Vehicle.rating_avg.desc(), Vehicle.created_at.desc())
 
     rows = (await db.execute(stmt)).scalars().all()
     visible_rows: list[Vehicle] = []
@@ -200,6 +214,32 @@ async def list_vehicles(
         if mine or v.is_available:
             visible_rows.append(v)
     return await _hydrate_vehicles_with_occupancy(db, visible_rows, current_user)
+
+
+@router.get("/categories")
+async def list_vehicle_categories(db: AsyncSession = Depends(get_db)):
+    return {
+        "groups": VEHICLE_CATEGORY_GROUPS,
+        "categories": await get_vehicle_categories(db),
+    }
+
+
+async def _validated_category(
+    db: AsyncSession,
+    category: str,
+    current_category: str | None = None,
+) -> str:
+    categories = await get_vehicle_categories(db)
+    cleaned = " ".join(category.split())
+    for item in categories:
+        if item["id"].casefold() == cleaned.casefold():
+            return item["id"]
+    if current_category and cleaned.casefold() == " ".join(current_category.split()).casefold():
+        return current_category
+    raise HTTPException(
+        status_code=400,
+        detail="Select an approved Vehicle Category from the current ROVANTA category list.",
+    )
 
 
 @router.get("/{slug}", response_model=VehicleOut)
@@ -264,15 +304,16 @@ async def create_vehicle(
                 ),
             )
 
+    canonical_category = await _validated_category(db, payload.category)
     vehicle = Vehicle(
         slug=_slugify(payload.title, payload.city),
         owner_id=current_user.id,
-        title=payload.title.strip(),
+        title=" ".join(payload.title.split()),
         make=payload.make.strip(),
         model=payload.model.strip(),
         year=payload.year,
         plate_number=payload.plate_number.strip().upper(),
-        category=payload.category,
+        category=canonical_category,
         transmission=payload.transmission,
         fuel_type=payload.fuel_type,
         seats=payload.seats,
@@ -371,6 +412,14 @@ async def update_vehicle(
         raise HTTPException(status_code=404, detail="Vehicle not found or unauthorized")
 
     data = payload.model_dump(exclude_unset=True)
+    if "title" in data:
+        if not isinstance(data["title"], str) or not data["title"].strip():
+            raise HTTPException(status_code=400, detail="Public Listing Title is required.")
+        data["title"] = " ".join(data["title"].split())
+    if "category" in data:
+        if not isinstance(data["category"], str) or not data["category"].strip():
+            raise HTTPException(status_code=400, detail="Vehicle Category is required.")
+        data["category"] = await _validated_category(db, data["category"], current_category=vehicle.category)
     addons_payload = data.pop("addons", None)
     for k, val in data.items():
         if k == "plate_number" and isinstance(val, str):

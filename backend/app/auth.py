@@ -45,7 +45,7 @@ async def create_session_token(
     existing_sid: str | None = None,
 ) -> tuple[str, str, int]:
     """
-    Create a 5-minute JWT bound to a Redis session key (`sid`).
+    Create a session-bound JWT for the active session key (`sid`).
     Returns (access_token, sid, expires_at_unix_seconds).
     """
     ttl = ttl_seconds or session_ttl_seconds()
@@ -62,7 +62,7 @@ async def create_session_token(
     try:
         await redis_client.set(f"{SESSION_KEY_PREFIX}{sid}", str(user.id), ex=ttl)
     except Exception:
-        # JWT exp still strictly enforces the 5-minute timeout if Redis is unreachable
+        # JWT exp still strictly enforces the configured session timeout if Redis is unreachable
         pass
     return token, sid, exp
 
@@ -118,7 +118,7 @@ async def _validate_payload(token_str: str) -> tuple[UUID, str | None]:
     except jwt.ExpiredSignatureError:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Session timed out after 5 minutes of inactivity. Please sign in again.",
+            detail="Session timed out after 10 minutes of inactivity. Please sign in again.",
         )
     except Exception:
         raise HTTPException(
@@ -149,6 +149,11 @@ async def get_user_from_token_str(token_str: str, db: AsyncSession) -> User:
     user = result.scalar_one_or_none()
     if not user:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="User not found")
+    if not user.account_verified:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Account verification required. Verify your email before accessing this resource.",
+        )
     setattr(user, "_session_sid", sid)
     return user
 
@@ -173,4 +178,5 @@ async def get_optional_user(
     except HTTPException:
         return None
     result = await db.execute(select(User).where(User.id == user_id))
-    return result.scalar_one_or_none()
+    user = result.scalar_one_or_none()
+    return user if user and user.account_verified else None
