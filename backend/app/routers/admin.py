@@ -37,7 +37,12 @@ from app.security import (
     validate_ephemeral_ticket,
 )
 from app.services.email_service import fire_and_forget_email
-from app.services.email_service import email_delivery_ready, send_email_async
+from app.services.email_service import (
+    email_delivery_from,
+    email_delivery_ready,
+    email_failure_code,
+    send_email_async,
+)
 from app.services.account_verification_service import (
     account_has_active_otp,
     account_otp_status,
@@ -1038,7 +1043,7 @@ async def admin_update_user(
                 ("Reviewed By", admin.full_name),
             ],
             cta_label="Open ROVANTA",
-            cta_url=f"{settings.app_public_url}/{'owner' if user.account_type == 'business' else 'renter'}",
+            cta_url=f"{settings.frontend_base_url}/{'owner' if user.account_type == 'business' else 'renter'}",
         )
 
     return serialized
@@ -1422,18 +1427,45 @@ async def admin_audit_logs(
     ]
 
 
+async def _latest_delivery_summary(db: AsyncSession, channel: str) -> dict | None:
+    row = (
+        await db.execute(
+            select(DeliveryLog)
+            .where(DeliveryLog.channel == channel)
+            .order_by(desc(DeliveryLog.created_at))
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    if not row:
+        return None
+    return {
+        "status": row.status,
+        "failure_code": row.failure_code,
+        "created_at": row.created_at.isoformat() if row.created_at else None,
+    }
+
+
 @router.get("/email/status")
-async def admin_email_status(_admin: User = Depends(require_admin)):
+async def admin_email_status(
+    db: AsyncSession = Depends(get_db),
+    _admin: User = Depends(require_admin),
+):
+    email_ready = email_delivery_ready()
     return {
         "email": {
-            "enabled": settings.smtp_enabled,
-            "ready": email_delivery_ready(),
-            "host": settings.smtp_host,
-            "from": settings.smtp_from_email or settings.smtp_username or None,
+            "provider": "resend",
+            "enabled": email_ready,
+            "ready": email_ready,
+            "host": "api.resend.com",
+            "port": 443,
+            "from": email_delivery_from(),
+            "frontend_url": settings.frontend_base_url,
+            "last_delivery": await _latest_delivery_summary(db, "email"),
         },
         "sms": {
             "provider": settings.sms_provider or None,
             "ready": sms_delivery_ready(),
+            "last_delivery": await _latest_delivery_summary(db, "sms"),
         },
     }
 
@@ -1509,11 +1541,7 @@ async def admin_send_test_email(
         ],
         delivery_kind="admin_test",
     )
-    failure_code = {
-        "SMTP disabled": "smtp_disabled",
-        "SMTP credentials not configured": "smtp_not_configured",
-        "Synthetic demo email skipped": "synthetic_recipient_skipped",
-    }.get(error, error)
+    failure_code = email_failure_code(error)
     await record_audit(
         db,
         admin,
@@ -1529,9 +1557,9 @@ async def admin_send_test_email(
         "recipient_masked": mask_destination("email", target.email),
         "failure_code": failure_code,
         "message": (
-            "SMTP accepted the test email; inbox placement is not confirmed."
+            "Resend accepted the test email; inbox placement is not confirmed."
             if accepted
-            else "The email provider did not accept the test. Check the delivery log and provider settings."
+            else "Resend did not accept the test email. Check the delivery log and Resend configuration."
         ),
     }
 
@@ -1640,7 +1668,7 @@ async def admin_send_test_otp(
         if not email_delivery_ready():
             raise HTTPException(
                 status_code=503,
-                detail="Email delivery is not configured. Set SMTP_* environment variables first.",
+                detail="Email delivery is not configured. Set RESEND_API_KEY, RESEND_FROM_EMAIL and FRONTEND_URL first.",
             )
         destination = payload.destination.strip().lower()
         local, separator, domain = destination.partition("@")
@@ -1711,11 +1739,7 @@ async def admin_send_test_otp(
             otp_ref=f"admin:{admin.id}",
         )
 
-    failure_code = {
-        "SMTP disabled": "smtp_disabled",
-        "SMTP credentials not configured": "smtp_not_configured",
-        "Synthetic demo email skipped": "synthetic_recipient_skipped",
-    }.get(error, error)
+    failure_code = email_failure_code(error)
     await record_audit(
         db,
         admin,

@@ -41,6 +41,14 @@ services:
         sync: false # Set to your Vercel URL, e.g. https://rovanta.vercel.app
       - key: APP_PUBLIC_URL
         sync: false # Set to your Vercel URL, e.g. https://rovanta.vercel.app
+      - key: RESEND_API_KEY
+        sync: false
+      - key: RESEND_FROM_EMAIL
+        sync: false
+      - key: RESEND_FROM_NAME
+        value: Rovanta
+      - key: FRONTEND_URL
+        sync: false
       - key: STORAGE_BACKEND
         value: r2
       - key: R2_ACCOUNT_ID

@@ -630,7 +630,7 @@ async def submit_mobile_money_payment(
 
     await db.commit()
 
-    # Send real emails via Gmail SMTP
+    # Send transactional emails via Resend
     if booking.owner and booking.owner.email:
         fire_and_forget_email(
             to_email=booking.owner.email,
@@ -649,7 +649,7 @@ async def submit_mobile_money_payment(
                 ("Amount Reported", f"TZS {payload.amount_tzs:,}"),
             ],
             cta_label="Review & Confirm Payment",
-            cta_url=f"{settings.app_public_url}/owner/bookings/{booking.id}",
+            cta_url=f"{settings.frontend_base_url}/owner/bookings/{booking.id}",
         )
     # Renter receives instant in-app status update; official receipt email is sent once Owner confirms
 
@@ -883,9 +883,9 @@ async def confirm_payment_received(
 
     await db.commit()
 
-    # Send real confirmation / digital receipt emails via Gmail SMTP
+    # Send confirmation / digital receipt emails via Resend
     if next_status == "OWNER_CONFIRMED" and generated_receipt:
-        verify_url = f"{settings.app_public_url}/verify/receipt/{generated_receipt.verification_token}"
+        verify_url = f"{settings.frontend_base_url}/verify/receipt/{generated_receipt.verification_token}"
         receipt_details = [
             ("Receipt Number", generated_receipt.receipt_number),
             ("Booking Reference", booking.booking_ref),
@@ -916,7 +916,7 @@ async def confirm_payment_received(
                     details=receipt_details,
                     cta_label="Verify Official Receipt",
                     cta_url=verify_url,
-                    footer_note=f"Open booking in ROVANTA: {settings.app_public_url}{portal_path}",
+                    footer_note=f"Open booking in ROVANTA: {settings.frontend_base_url}{portal_path}",
                 )
     elif next_status == "PARTIALLY_PAID" and booking.renter and booking.renter.email:
         remaining = max(0, payment.amount_due_tzs - payment.amount_paid_tzs)
@@ -935,7 +935,7 @@ async def confirm_payment_received(
                 ("Remaining Balance", f"TZS {remaining:,}"),
             ],
             cta_label="Complete Remaining Payment",
-            cta_url=f"{settings.app_public_url}/renter/trips/{booking.id}",
+            cta_url=f"{settings.frontend_base_url}/renter/trips/{booking.id}",
         )
 
     return await _build_payment_detail(db, booking, payment)
@@ -1038,7 +1038,7 @@ async def reject_payment_submission(
                 ("Amount", f"TZS {submission.amount_tzs:,}"),
             ],
             cta_label="Resubmit Payment Details",
-            cta_url=f"{settings.app_public_url}/renter/trips/{booking.id}",
+            cta_url=f"{settings.frontend_base_url}/renter/trips/{booking.id}",
         )
 
     return await _build_payment_detail(db, booking, payment)
@@ -1152,7 +1152,7 @@ async def create_payment_adjustment(
                 f"Reason: {payload.reason.strip()}",
             ],
             cta_label="View Booking Ledger",
-            cta_url=f"{settings.app_public_url}/renter/trips/{booking.id}",
+            cta_url=f"{settings.frontend_base_url}/renter/trips/{booking.id}",
         )
     elif payload.kind == "DISPUTE":
         target_user = booking.owner if current_user.id == booking.renter_id else booking.renter
@@ -1168,7 +1168,7 @@ async def create_payment_adjustment(
                     f"Details: {payload.reason.strip()}",
                 ],
                 cta_label="Review Booking",
-                cta_url=f"{settings.app_public_url}{target_path}",
+                cta_url=f"{settings.frontend_base_url}{target_path}",
             )
 
     return await _build_payment_detail(db, booking, payment)

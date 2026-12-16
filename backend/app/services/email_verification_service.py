@@ -22,7 +22,7 @@ def hash_email_verification_token(raw_token: str) -> str:
 
 
 def build_email_verification_link(raw_token: str) -> str:
-    base = settings.app_public_url.strip().rstrip("/") or "http://localhost:3000"
+    base = settings.frontend_base_url
     return f"{base}/auth/verify-email?token={quote(raw_token, safe='')}"
 
 
@@ -166,16 +166,32 @@ async def consume_and_verify_email_token(db: AsyncSession, raw_token: str) -> Us
 
 
 _EMAIL_FAILURE_MESSAGES = {
-    "smtp_disabled": (
-        "Email delivery is turned off on this server. Set SMTP_ENABLED=true and configure "
-        "SMTP_HOST, SMTP_USERNAME, SMTP_PASSWORD, SMTP_FROM_EMAIL and APP_PUBLIC_URL, then resend."
+    "resend_not_configured": (
+        "Email delivery is not configured yet. Set RESEND_API_KEY, RESEND_FROM_EMAIL and FRONTEND_URL "
+        "in the backend environment, then resend this email."
     ),
-    "smtp_not_configured": (
-        "Email delivery is not configured yet. Set SMTP_HOST, SMTP_USERNAME, SMTP_PASSWORD, "
-        "SMTP_FROM_EMAIL and APP_PUBLIC_URL in the backend environment, then resend this email."
+    "resend_auth_failed": (
+        "The email provider rejected the server credentials. Check the Resend API key configuration, then resend."
     ),
+    "resend_rate_limited": (
+        "Email delivery is temporarily rate limited. Please wait a moment and resend."
+    ),
+    "resend_rejected": (
+        "The email request was rejected by the provider. Check your email address and resend."
+    ),
+    "resend_delivery_failed": (
+        "The email could not be delivered right now. Check your email address and try resending."
+    ),
+    "invalid_email_address": "Enter a valid email address, then resend the verification email.",
     "synthetic_recipient_skipped": (
         "This email domain cannot receive verification messages. Use a real email address and resend."
+    ),
+    # Legacy codes kept for older stored delivery outcomes.
+    "smtp_disabled": (
+        "Email delivery is not configured yet. Set RESEND_API_KEY, RESEND_FROM_EMAIL and FRONTEND_URL, then resend."
+    ),
+    "smtp_not_configured": (
+        "Email delivery is not configured yet. Set RESEND_API_KEY, RESEND_FROM_EMAIL and FRONTEND_URL, then resend."
     ),
     "smtp_delivery_failed": (
         "The email could not be delivered right now. Check your email address and try resending."
@@ -195,14 +211,14 @@ _SMS_FAILURE_MESSAGES = {
 
 def delivery_failure_message(channel: str, code: str) -> str:
     if channel == "email":
-        return _EMAIL_FAILURE_MESSAGES.get(code, _EMAIL_FAILURE_MESSAGES["smtp_delivery_failed"])
+        return _EMAIL_FAILURE_MESSAGES.get(code, _EMAIL_FAILURE_MESSAGES["resend_delivery_failed"])
     return _SMS_FAILURE_MESSAGES.get(code, "The SMS could not be delivered right now. Please try resending in a moment.")
 
 
 def delivery_failure_detail(channel: str, error: str | None) -> tuple[str, str]:
     """Translate provider errors into a safe failure code and actionable message (never credentials)."""
     if channel == "email":
-        code = email_failure_code(error) or "smtp_delivery_failed"
+        code = email_failure_code(error) or "resend_delivery_failed"
     else:
         code = error or "sms_delivery_failed"
     return code, delivery_failure_message(channel, code)

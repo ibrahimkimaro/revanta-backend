@@ -10,6 +10,7 @@ from sqlalchemy.orm import selectinload
 
 from app.auth import get_current_user, get_optional_user
 from app.database import get_db, redis_client
+from app.services.email_service import schedule_email, send_vehicle_registration_email
 from app.services.monetization_service import get_user_effective_entitlements
 from app.services.vehicle_categories import (
     VEHICLE_CATEGORY_GROUPS,
@@ -373,6 +374,20 @@ async def create_vehicle(
             .where(Vehicle.id == vehicle.id)
         )
     ).scalar_one()
+    if refreshed.owner and refreshed.owner.email:
+        schedule_email(
+            send_vehicle_registration_email(
+                to_email=refreshed.owner.email,
+                full_name=refreshed.owner.full_name,
+                vehicle_title=refreshed.title,
+                category=refreshed.category,
+                city=refreshed.city,
+                daily_rate_tzs=refreshed.daily_rate_tzs,
+                plate_number=refreshed.plate_number,
+                is_available=refreshed.is_available,
+                is_verified=refreshed.is_verified,
+            )
+        )
     return VehicleOut.model_validate(refreshed)
 
 

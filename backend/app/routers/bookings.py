@@ -14,7 +14,12 @@ from app.auth import get_current_user
 from app.config import settings
 from app.database import get_db
 from app.models import Booking, BookingPayment, DigitalReceipt, Notification, User, Vehicle
-from app.services.email_service import fire_and_forget_email, send_email_async
+from app.services.email_service import (
+    fire_and_forget_email,
+    schedule_email,
+    send_booking_confirmation_email,
+    send_email_async,
+)
 from app.services.agreement_pdf_service import build_signed_agreement_pdf
 from app.services.payment_service import (
     ensure_booking_payment,
@@ -472,9 +477,22 @@ async def create_booking(
                 ("Payment Method", display_method),
             ],
             cta_label="Review Request in Owner Studio",
-            cta_url=f"{settings.app_public_url}/owner/bookings/{booking.id}",
+            cta_url=f"{settings.frontend_base_url}/owner/bookings/{booking.id}",
         )
-    # Renter sees request confirmation & payment instructions immediately inside the app (no echo email spam)
+    if current_user.email:
+        schedule_email(
+            send_booking_confirmation_email(
+                to_email=current_user.email,
+                full_name=current_user.full_name,
+                booking_ref=booking_ref,
+                vehicle_title=vehicle.title,
+                dates=f"{payload.start_date} to {payload.end_date}",
+                route=f"{payload.pickup_city} → {payload.dropoff_city}",
+                total=total,
+                payment_method=display_method,
+                cta_url=f"{settings.frontend_base_url}/renter/trips/{booking.id}",
+            )
+        )
 
     refreshed = await _load_booking(db, booking.id)
     return _to_booking_out(refreshed, current_user.id)
@@ -667,7 +685,7 @@ async def update_booking_status(
                     ("Status", payload.status.replace("_", " ")),
                 ],
                 cta_label="Open Trip & Agreement",
-                cta_url=f"{settings.app_public_url}{target_link}",
+                cta_url=f"{settings.frontend_base_url}{target_link}",
             )
 
     refreshed = await _load_booking(db, booking.id)
@@ -850,7 +868,7 @@ async def send_signing_otp(
         "email_sent": email_sent,
         "email_error": None if email_sent else email_err,
         "expires_in_sec": 600,
-        # Expose demo fallback ONLY for synthetic @rovanta.tz seed accounts or if SMTP failed
+        # Expose fallback ONLY for synthetic @rovanta.tz seed accounts or if email delivery failed
         "demo_otp": None if email_sent else code,
     }
 
@@ -1193,7 +1211,7 @@ async def log_traffic_fine(
                 f"Reason: {payload.reason.strip()}",
             ],
             cta_label="View Trip Details",
-            cta_url=f"{settings.app_public_url}/renter/trips/{booking.id}",
+            cta_url=f"{settings.frontend_base_url}/renter/trips/{booking.id}",
         )
     refreshed = await _load_booking(db, booking.id)
     rtok = await _receipt_token_for(db, booking.id)

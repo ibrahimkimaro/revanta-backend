@@ -35,7 +35,16 @@ from app.security import (
     validate_password_complexity,
     validate_safe_url,
 )
-from app.services.email_service import fire_and_forget_email
+from app.services.email_service import (
+    email_delivery_ready,
+    fire_and_forget_email,
+    schedule_email,
+    send_driver_registration_email,
+    send_password_changed_email,
+    send_password_reset_email,
+    send_security_notification_email,
+    send_welcome_email,
+)
 from app.services.realtime_sync import (
     publish_admin_event,
     publish_user_event,
@@ -66,7 +75,6 @@ from app.services.account_verification_service import (
     verification_reopen_state,
     verify_account_otp,
 )
-from app.services.email_service import email_delivery_ready
 from app.services.email_verification_service import consume_and_verify_email_token
 from app.services.sms_service import sms_delivery_ready
 
@@ -202,18 +210,7 @@ async def _issue_verified_session(
     else:
         await _clear_remember_cookie(request, response)
 
-    fire_and_forget_email(
-        to_email=user.email,
-        subject="Welcome to Rovanta · Your Account is Ready",
-        headline=f"Welcome to ROVANTA, {user.full_name}!",
-        badge="Account Verified",
-        body_lines=[
-            "Your ROVANTA account has been verified successfully.",
-            "You can now sign in to manage rentals, driver bookings, payments, digital agreements, and receipts.",
-        ],
-        cta_label="Open ROVANTA",
-        cta_url=f"{settings.app_public_url.rstrip('/')}/auth",
-    )
+    schedule_email(send_welcome_email(to_email=user.email, full_name=user.full_name))
     return AuthResponse(
         access_token=access_token,
         chat_token=generate_chat_token(user),
@@ -741,19 +738,22 @@ async def update_profile(
 
     if email_changed:
         for target in (old_email, current_user.email):
-            fire_and_forget_email(
-                to_email=target,
-                subject="Security Notice · Your Rovanta Email Address Was Updated",
-                headline="Account Email Address Updated",
-                badge="Account Security",
-                body_lines=[
-                    f"Hi {current_user.full_name}, the email address on your ROVANTA account was changed.",
-                    "If you did not authorize this change, please contact ROVANTA support immediately.",
-                ],
-                details=[
-                    ("Previous Email", old_email),
-                    ("New Email", current_user.email),
-                ],
+            schedule_email(
+                send_security_notification_email(
+                    to_email=target,
+                    full_name=current_user.full_name,
+                    subject="Security Notice · Your Rovanta Email Address Was Updated",
+                    headline="Account Email Address Updated",
+                    body_lines=[
+                        f"Hi {current_user.full_name}, the email address on your ROVANTA account was changed.",
+                        "If you did not authorize this change, please contact ROVANTA support immediately.",
+                    ],
+                    details=[
+                        ("Previous Email", old_email),
+                        ("New Email", current_user.email),
+                    ],
+                    cta_label="Review Account Security",
+                )
             )
     return user_public
 
@@ -833,26 +833,16 @@ async def forgot_password(
         await redis_client.set(f"pwdreset_tok:{token_hash}", norm_email, ex=ttl_sec)
 
         reset_url = (
-            f"{settings.app_public_url.rstrip('/')}/auth"
+            f"{settings.frontend_base_url}/auth"
             f"?mode=reset&token={quote(raw_token)}&email={quote(norm_email)}"
         )
-        fire_and_forget_email(
-            to_email=user.email,
-            subject=f"Rovanta Password Reset Code: {code}",
-            headline="Reset Your ROVANTA Password",
-            badge="Password Reset",
-            body_lines=[
-                f"Hi {user.full_name}, we received a request to reset the password for your ROVANTA account.",
-                "Enter the 6-digit verification code below on the login page, or click the secure reset button. Both expire in 15 minutes.",
-                "If you did not request a password reset, you can safely ignore this email — your password has not changed.",
-            ],
-            details=[
-                ("6-Digit Reset Code", code),
-                ("Valid For", "15 minutes (single-use)"),
-                ("Account Email", user.email),
-            ],
-            cta_label="Create New Password",
-            cta_url=reset_url,
+        schedule_email(
+            send_password_reset_email(
+                to_email=user.email,
+                full_name=user.full_name,
+                code=code,
+                reset_url=reset_url,
+            )
         )
 
     return {
@@ -925,15 +915,8 @@ async def reset_password(
     # Single-use: immediately purge reset tokens from Redis
     await redis_client.delete(f"pwdreset:{norm_email}", f"pwdreset_tok:{rec.get('token_hash', '')}")
 
-    fire_and_forget_email(
-        to_email=user.email,
-        subject="Security Alert · Your Rovanta Password Was Reset",
-        headline="Your Password Has Been Reset",
-        badge="Security",
-        body_lines=[
-            f"Hi {user.full_name}, your ROVANTA account password was just reset successfully.",
-            "If you did not perform this reset, please contact ROVANTA support immediately.",
-        ],
+    schedule_email(
+        send_password_changed_email(to_email=user.email, full_name=user.full_name, action="reset")
     )
     return {"status": "ok", "message": "Password reset successfully! You can now sign in with your new password."}
 
@@ -951,15 +934,12 @@ async def change_password(
         raise HTTPException(status_code=400, detail=strong_err or "Password does not meet complexity policy")
     current_user.password_hash = hash_password(payload.new_password)
     await db.commit()
-    fire_and_forget_email(
-        to_email=current_user.email,
-        subject="Security Alert · Your Rovanta Password Was Changed",
-        headline="Password Updated Successfully",
-        badge="Security",
-        body_lines=[
-            f"Hi {current_user.full_name}, your ROVANTA account password was just updated.",
-            "If you did not make this change, please contact ROVANTA support immediately.",
-        ],
+    schedule_email(
+        send_password_changed_email(
+            to_email=current_user.email,
+            full_name=current_user.full_name,
+            action="changed",
+        )
     )
     return {"status": "ok", "message": "Password updated successfully"}
 
@@ -1159,7 +1139,7 @@ async def activate_account_role(
                     ("24-Hour Deadline", current_user.owner_onboarding_deadline.strftime("%Y-%m-%d %H:%M UTC") if current_user.owner_onboarding_deadline else "24 hours"),
                 ],
                 cta_label="Add Your Vehicle & Verify",
-                cta_url=f"{settings.app_public_url}/owner",
+                cta_url=f"{settings.frontend_base_url}/owner",
             )
 
     elif payload.role == "driver":
@@ -1207,21 +1187,17 @@ async def activate_account_role(
                     is_read=False,
                 )
             )
-            fire_and_forget_email(
-                to_email=current_user.email,
-                subject="Rovanta · Pro Driver Account Activated (24-Hour Verification Window)",
-                headline="Complete Your Professional Driver Verification Within 24 Hours",
-                badge="24h Driver KYC",
-                body_lines=[
-                    f"Hi {current_user.full_name}, you activated a Professional Driver workspace on ROVANTA.",
-                    "For rider and vehicle safety, driver accounts start UNVERIFIED by default. Submit your driving licence, NIDA/Passport, and selfie within 24 hours so an Administrator can verify your profile.",
-                ],
-                details=[
-                    ("Driver Status", "UNVERIFIED (Draft)"),
-                    ("24-Hour Deadline", current_user.driver_onboarding_deadline.strftime("%Y-%m-%d %H:%M UTC") if current_user.driver_onboarding_deadline else "24 hours"),
-                ],
-                cta_label="Submit Driving Licence & KYC",
-                cta_url=f"{settings.app_public_url}/driver?tab=verification",
+            schedule_email(
+                send_driver_registration_email(
+                    to_email=current_user.email,
+                    full_name=current_user.full_name,
+                    deadline_label=(
+                        current_user.driver_onboarding_deadline.strftime("%Y-%m-%d %H:%M UTC")
+                        if current_user.driver_onboarding_deadline
+                        else "24 hours"
+                    ),
+                    cta_url=f"{settings.frontend_base_url}/driver?tab=verification",
+                )
             )
 
     elif payload.role == "individual":

@@ -318,7 +318,7 @@ async def push_driver_notification(
             body_lines=[body],
             details=email_details,
             cta_label=cta_label or "Open ROVANTA",
-            cta_url=f"{settings.app_public_url}{link}",
+            cta_url=f"{settings.frontend_base_url}{link}",
         )
 
 

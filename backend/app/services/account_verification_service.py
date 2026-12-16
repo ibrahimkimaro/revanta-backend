@@ -13,7 +13,7 @@ from app.config import settings
 from app.database import redis_client
 from app.models import AuditLog, User
 from app.services.delivery_audit import mask_destination
-from app.services.email_service import email_delivery_ready, send_email_async
+from app.services.email_service import email_delivery_ready, send_account_verification_email
 from app.services.email_verification_service import (
     build_email_verification_link,
     delivery_failure_detail,
@@ -332,7 +332,7 @@ async def last_delivery_outcome(user: User) -> DeliveryOutcome | None:
         return None
     if data.get("accepted"):
         return DeliveryOutcome(accepted=True)
-    code = str(data.get("error_code") or "smtp_delivery_failed")
+    code = str(data.get("error_code") or "resend_delivery_failed")
     message = delivery_failure_message(user.account_verification_channel, code)
     return DeliveryOutcome(accepted=False, error_code=code, delivery_error=message)
 
@@ -406,30 +406,12 @@ async def issue_account_otp(
             raise RuntimeError("A database session is required to issue an email verification token.")
         raw_token = await issue_email_verification_token(db, user.id, expires_at)
         verification_link = build_email_verification_link(raw_token)
-        accepted, error = await send_email_async(
+        accepted, error = await send_account_verification_email(
             to_email=user.email,
-            subject="Verify your ROVANTA email address",
-            headline="Verify your email address",
-            badge="Account Verification",
-            body_lines=[
-                f"Hi {user.full_name}, welcome to ROVANTA. Please verify your email address to activate your account.",
-                f"Click the secure button below to verify your email. This link expires in {window_label} and can only be used once.",
-                "If the button does not work, copy and paste the verification link shown below into your browser. Never share this link or your code with anyone.",
-            ],
-            details=[
-                ("Verification Link", verification_link),
-                ("Valid For", f"{window_label} (single-use)"),
-                ("Account Email", user.email),
-            ],
-            cta_label="Verify My Email",
-            cta_url=verification_link,
-            highlight_code=code,
-            highlight_label="6-Digit Verification Code (optional)",
-            footer_note=(
-                f"ROVANTA Mobility Tanzania · This verification link is single-use and expires in {window_label}. "
-                "If you did not create this account, you can ignore this email."
-            ),
-            delivery_kind="email_verification",
+            full_name=user.full_name,
+            verification_link=verification_link,
+            code=code,
+            window_label=window_label,
             otp_ref=f"account:{user.id}",
         )
         return await _record_delivery_outcome(

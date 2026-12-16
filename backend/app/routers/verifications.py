@@ -1271,7 +1271,7 @@ async def admin_review_verification_document(
                     ("Reviewed By", admin.full_name),
                 ],
                 cta_label="Open ROVANTA Settings",
-                cta_url=f"{settings.app_public_url}/{'owner' if target_user.account_type == 'business' else 'driver' if target_user.account_type == 'driver' else 'renter'}",
+                cta_url=f"{settings.frontend_base_url}/{'owner' if target_user.account_type == 'business' else 'driver' if target_user.account_type == 'driver' else 'renter'}",
             )
 
     return serialized

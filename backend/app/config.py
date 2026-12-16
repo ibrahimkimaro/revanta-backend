@@ -13,7 +13,18 @@ class Settings(BaseSettings):
     cookie_secure: bool = False
     remember_cookie_ttl_seconds: int = 2592000
 
-    # Real SMTP Email Configuration (Set SMTP_USERNAME / SMTP_PASSWORD in Render Environment Variables)
+    # Transactional email via Resend HTTPS API (outbound SMTP ports are blocked on Render)
+    resend_api_key: str = ""
+    resend_from_email: str = ""
+    resend_from_name: str = "Rovanta"
+    resend_api_base_url: str = "https://api.resend.com"
+    resend_timeout_seconds: float = 8.0
+    resend_max_attempts: int = 3
+    resend_retry_base_delay_seconds: float = 0.4
+    resend_retry_max_delay_seconds: float = 2.0
+    # Public frontend URL used for email verification links, password resets and CTA buttons.
+    frontend_url: str = ""
+    # Legacy SMTP settings are retained only for backwards-compatible config parsing; email now uses Resend.
     smtp_enabled: bool = True
     smtp_host: str = "smtp.gmail.com"
     smtp_port: int = 587
@@ -74,6 +85,11 @@ class Settings(BaseSettings):
     @property
     def cors_list(self) -> list[str]:
         return [o.strip() for o in self.cors_origins.split(",") if o.strip()]
+
+    @property
+    def frontend_base_url(self) -> str:
+        base = (self.frontend_url or self.app_public_url or "http://localhost:3000").strip().rstrip("/")
+        return base or "http://localhost:3000"
 
     @property
     def async_database_url(self) -> str:
