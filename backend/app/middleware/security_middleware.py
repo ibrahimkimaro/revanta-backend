@@ -262,8 +262,15 @@ class SecurityDefenseMiddleware(BaseHTTPMiddleware):
 
     @staticmethod
     def _attach_headers(response, path: str) -> None:
+        is_preview_doc = path.endswith("/image") or path.endswith("/evidence")
+        is_public_media = path.startswith("/api/uploads/public/") or path.startswith("/uploads/")
+
         response.headers.setdefault("X-Content-Type-Options", "nosniff")
-        response.headers.setdefault("X-Frame-Options", "DENY")
+        if is_preview_doc or is_public_media:
+            response.headers.setdefault("Cross-Origin-Resource-Policy", "cross-origin")
+        else:
+            response.headers.setdefault("X-Frame-Options", "DENY")
+
         response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
         response.headers.setdefault(
             "Permissions-Policy",
@@ -273,7 +280,12 @@ class SecurityDefenseMiddleware(BaseHTTPMiddleware):
             "Strict-Transport-Security",
             "max-age=31536000; includeSubDomains; preload",
         )
-        if not path.endswith("/image"):
+        if is_preview_doc:
+            response.headers.setdefault(
+                "Content-Security-Policy",
+                "default-src 'self'; frame-ancestors 'self' https://rovanta-kappa.vercel.app https://*.vercel.app http://localhost:3000",
+            )
+        elif not is_public_media:
             response.headers.setdefault(
                 "Content-Security-Policy",
                 "default-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'self'",

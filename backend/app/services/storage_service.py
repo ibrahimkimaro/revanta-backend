@@ -313,8 +313,12 @@ class StorageService:
             raise StorageError(f"Unsupported storage backend: {settings.storage_backend}")
         if not settings.r2_public_base_url:
             raise StorageError("R2_PUBLIC_BASE_URL is required for public files")
+        base = settings.r2_public_base_url.rstrip("/")
+        # Guard against private S3 API endpoints (*.r2.cloudflarestorage.com) which fail in browser <img> tags with CORB/403
+        if ".r2.cloudflarestorage.com" in base.lower():
+            return f"/api/uploads/public/{quote(safe_key, safe='/')}"
         r2_key = self._r2_key(safe_key, "public")
-        return f"{settings.r2_public_base_url.rstrip('/')}/{quote(r2_key, safe='/')}"
+        return f"{base}/{quote(r2_key, safe='/')}"
 
     async def migrate_local_files(self) -> dict[str, int]:
         """Copy legacy files to their configured buckets, then securely remove local copies."""
