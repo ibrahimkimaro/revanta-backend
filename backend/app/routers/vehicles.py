@@ -225,6 +225,58 @@ async def list_vehicle_categories(db: AsyncSession = Depends(get_db)):
     }
 
 
+@router.get("/owner/{owner_ref}")
+async def get_public_owner_fleet(
+    owner_ref: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: User | None = Depends(get_optional_user),
+):
+    """Public shareable fleet storefront for an owner (by username or UUID). Never exposes private KYC/NIDA/TIN."""
+    ref = owner_ref.strip()
+    owner: User | None = None
+    try:
+        uid = UUID(ref)
+        owner = (await db.execute(select(User).where(User.id == uid))).scalar_one_or_none()
+    except ValueError:
+        owner = (
+            await db.execute(select(User).where(func.lower(User.username) == ref.lower()))
+        ).scalar_one_or_none()
+
+    if not owner:
+        raise HTTPException(status_code=404, detail="Fleet owner profile not found")
+
+    stmt = (
+        select(Vehicle)
+        .options(selectinload(Vehicle.owner), selectinload(Vehicle.addons))
+        .where(Vehicle.owner_id == owner.id)
+        .order_by(Vehicle.rating_avg.desc(), Vehicle.created_at.desc())
+    )
+    rows = (await db.execute(stmt)).scalars().all()
+    visible_rows: list[Vehicle] = []
+    for v in rows:
+        _apply_compliance_lock(v)
+        if v.is_available:
+            visible_rows.append(v)
+
+    hydrated = await _hydrate_vehicles_with_occupancy(db, visible_rows, current_user)
+    return {
+        "owner": {
+            "id": str(owner.id),
+            "username": owner.username,
+            "full_name": owner.full_name,
+            "business_name": owner.business_name or owner.full_name,
+            "city": owner.city,
+            "phone": owner.phone,
+            "avatar_url": owner.avatar_url,
+            "verification_status": owner.verification_status,
+            "owner_verification_status": getattr(owner, "owner_verification_status", owner.verification_status),
+            "member_since": owner.created_at.isoformat() if owner.created_at else None,
+            "vehicles_count": len(hydrated),
+        },
+        "vehicles": [v.model_dump(mode="json") for v in hydrated],
+    }
+
+
 async def _validated_category(
     db: AsyncSession,
     category: str,

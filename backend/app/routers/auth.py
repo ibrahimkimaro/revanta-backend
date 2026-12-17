@@ -1239,3 +1239,197 @@ async def get_chat_token(current_user: User = Depends(get_current_user)):
         "username": current_user.username,
         "name": current_user.business_name or current_user.full_name,
     }
+
+
+# ==============================================================================
+# WEBAUTHN PASSKEY (FACE ID / FINGERPRINT) REGISTRATION & 1-TAP SIGN-IN
+# ==============================================================================
+
+
+class PasskeyRegisterVerifyRequest(BaseModel):
+    credential_id: str = Field(min_length=8, max_length=512)
+    client_data_json: str = Field(min_length=10, max_length=4000)
+    device_label: str | None = Field(default=None, max_length=120)
+
+
+class PasskeyLoginOptionsRequest(BaseModel):
+    email: str | None = Field(default=None, max_length=254)
+    credential_id: str | None = Field(default=None, max_length=512)
+
+
+class PasskeyLoginVerifyRequest(BaseModel):
+    credential_id: str = Field(min_length=8, max_length=512)
+    challenge: str = Field(min_length=16, max_length=256)
+    client_data_json: str = Field(min_length=10, max_length=4000)
+    authenticator_data: str = Field(min_length=10, max_length=2000)
+    remember_me: bool = True
+
+
+def _b64url_decode_padded(val: str) -> bytes:
+    import base64
+
+    s = val.strip()
+    pad = "=" * ((4 - len(s) % 4) % 4)
+    return base64.urlsafe_b64decode((s + pad).encode("ascii"))
+
+
+@router.post("/passkey/register-options")
+async def passkey_register_options(
+    request: Request,
+    current_user: User = Depends(get_current_user),
+):
+    challenge = secrets.token_urlsafe(32)
+    await redis_client.set(f"rovanta:pk_reg:{current_user.id}", challenge, ex=180)
+    origin_host = (request.headers.get("origin") or "").replace("https://", "").replace("http://", "").split(":")[0].split("/")[0]
+    rp_id = origin_host or "localhost"
+    return {
+        "challenge": challenge,
+        "rp_id": rp_id,
+        "rp_name": "ROVANTA",
+        "user": {
+            "id": str(current_user.id),
+            "name": current_user.email,
+            "displayName": current_user.full_name,
+        },
+    }
+
+
+@router.post("/passkey/register-verify")
+async def passkey_register_verify(
+    payload: PasskeyRegisterVerifyRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    expected_challenge = await redis_client.get(f"rovanta:pk_reg:{current_user.id}")
+    if not expected_challenge:
+        raise HTTPException(status_code=400, detail="Passkey registration challenge expired. Please try again.")
+
+    try:
+        client_data = json.loads(_b64url_decode_padded(payload.client_data_json).decode("utf-8"))
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid WebAuthn client data.")
+
+    if client_data.get("type") != "webauthn.create" or client_data.get("challenge") != expected_challenge:
+        raise HTTPException(status_code=400, detail="Passkey registration challenge mismatch.")
+
+    await redis_client.delete(f"rovanta:pk_reg:{current_user.id}")
+
+    prefs = dict(current_user.preferences or {})
+    passkeys = list(prefs.get("passkeys") or [])
+    if not any(p.get("credential_id") == payload.credential_id for p in passkeys):
+        passkeys.append(
+            {
+                "credential_id": payload.credential_id,
+                "device_label": (payload.device_label or "Biometric Passkey")[:120],
+                "created_at": datetime.now(timezone.utc).isoformat(),
+            }
+        )
+    prefs["passkeys"] = passkeys[-10:]
+    current_user.preferences = prefs
+    db.add(
+        AuditLog(
+            actor_id=current_user.id,
+            actor_name=current_user.full_name,
+            action="PASSKEY_REGISTERED",
+            entity_type="user",
+            entity_id=str(current_user.id),
+            summary=f"{current_user.full_name} enabled Face ID / Fingerprint Passkey on this device",
+        )
+    )
+    await db.commit()
+    return {"ok": True, "credential_id": payload.credential_id, "count": len(prefs["passkeys"])}
+
+
+@router.post("/passkey/login-options")
+async def passkey_login_options(
+    payload: PasskeyLoginOptionsRequest,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+):
+    allow_creds: list[str] = []
+    target_user: User | None = None
+
+    if payload.email and payload.email.strip():
+        target_user = (
+            await db.execute(select(User).where(User.email == payload.email.strip().lower()))
+        ).scalar_one_or_none()
+        if target_user:
+            for pk in (target_user.preferences or {}).get("passkeys") or []:
+                if pk.get("credential_id"):
+                    allow_creds.append(str(pk["credential_id"]))
+    elif payload.credential_id and payload.credential_id.strip():
+        allow_creds = [payload.credential_id.strip()]
+
+    if not allow_creds:
+        raise HTTPException(status_code=404, detail="No Face ID / Fingerprint Passkey is registered for this account yet.")
+
+    challenge = secrets.token_urlsafe(32)
+    await redis_client.set(
+        f"rovanta:pk_login:{challenge}",
+        json.dumps({"allow": allow_creds, "user_id": str(target_user.id) if target_user else None}),
+        ex=180,
+    )
+    origin_host = (request.headers.get("origin") or "").replace("https://", "").replace("http://", "").split(":")[0].split("/")[0]
+    return {
+        "challenge": challenge,
+        "rp_id": origin_host or "localhost",
+        "allow_credentials": allow_creds,
+    }
+
+
+@router.post("/passkey/login-verify", response_model=TokenResponse)
+async def passkey_login_verify(
+    payload: PasskeyLoginVerifyRequest,
+    request: Request,
+    response: Response,
+    db: AsyncSession = Depends(get_db),
+):
+    raw_chal = await redis_client.get(f"rovanta:pk_login:{payload.challenge}")
+    if not raw_chal:
+        raise HTTPException(status_code=400, detail="Passkey sign-in challenge expired. Please try again.")
+    await redis_client.delete(f"rovanta:pk_login:{payload.challenge}")
+
+    try:
+        client_data = json.loads(_b64url_decode_padded(payload.client_data_json).decode("utf-8"))
+        auth_data = _b64url_decode_padded(payload.authenticator_data)
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid WebAuthn assertion payload.")
+
+    if client_data.get("type") != "webauthn.get" or client_data.get("challenge") != payload.challenge:
+        raise HTTPException(status_code=400, detail="Passkey sign-in challenge mismatch.")
+
+    # Verify User Present (UP) bit in WebAuthn authenticatorData flags (byte 32)
+    if len(auth_data) < 33 or not (auth_data[32] & 0x01):
+        raise HTTPException(status_code=400, detail="Biometric user verification was not confirmed.")
+
+    chal_meta = json.loads(raw_chal)
+    if payload.credential_id not in (chal_meta.get("allow") or []):
+        raise HTTPException(status_code=403, detail="Unrecognized Passkey credential.")
+
+    # Resolve user owning this registered credential_id
+    user: User | None = None
+    if chal_meta.get("user_id"):
+        user = (await db.execute(select(User).where(User.id == UUID(chal_meta["user_id"])))).scalar_one_or_none()
+    if not user:
+        all_users = (await db.execute(select(User))).scalars().all()
+        for u in all_users:
+            if any(p.get("credential_id") == payload.credential_id for p in ((u.preferences or {}).get("passkeys") or [])):
+                user = u
+                break
+
+    if not user:
+        raise HTTPException(status_code=404, detail="No account matches this Passkey.")
+    if user.verification_status == "SUSPENDED":
+        raise HTTPException(status_code=403, detail="This account is suspended. Contact ROVANTA support.")
+
+    token = create_access_token(user)
+    if payload.remember_me:
+        await _set_remember_cookie(request, response, user)
+    else:
+        await _clear_remember_cookie(request, response)
+
+    return TokenResponse(
+        access_token=token,
+        chat_token=generate_chat_token(user),
+        user=_serialize_user_public(user),
+    )
