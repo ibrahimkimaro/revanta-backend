@@ -2,19 +2,49 @@
 
 from __future__ import annotations
 
+import math
 from sqlalchemy import desc, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from urllib.parse import quote
 
 from app.models import (
     Booking,
+    CommissionRule,
     DriverBooking,
     DriverProfile,
+    SubscriptionPlan,
     User,
     Vehicle,
     VerificationDocument,
 )
 from app.services.vehicle_categories import get_vehicle_categories, match_vehicle_categories
+
+TANZANIA_CITY_COORDS: dict[str, tuple[float, float]] = {
+    "dar es salaam": (-6.7924, 39.2083),
+    "dar": (-6.7924, 39.2083),
+    "arusha": (-3.3869, 36.6830),
+    "zanzibar": (-6.1659, 39.2026),
+    "dodoma": (-6.1630, 35.7516),
+    "moshi": (-3.3500, 37.3400),
+    "kilimanjaro": (-3.3500, 37.3400),
+    "mwanza": (-2.5164, 32.9175),
+    "mbeya": (-8.9094, 33.4608),
+    "morogoro": (-6.8278, 37.6591),
+    "tanga": (-5.0689, 39.0988),
+    "iringa": (-7.7667, 35.7000),
+    "kigoma": (-4.8769, 29.6267),
+    "tabora": (-5.0162, 32.8266),
+    "mtwara": (-10.2676, 40.1828),
+}
+
+
+def _haversine_km(lat1: float, lng1: float, lat2: float, lng2: float) -> float:
+    r = 6371.0
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dp = math.radians(lat2 - lat1)
+    dl = math.radians(lng2 - lng1)
+    a = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
+    return 2 * r * math.atan2(math.sqrt(a), math.sqrt(1 - a))
 
 TANZANIA_CITY_HINTS = (
     "dar es salaam",
@@ -132,10 +162,10 @@ async def build_live_rovanta_context(
     except Exception:
         pass
 
-    # 2. Live Approved & Available Pro Drivers (PUBLIC info ONLY — never PII!)
-    if any(w in q for w in ("driver", "dereva", "chauffeur", "hire", "pickup", "trip", "safari")):
+    # 2. Live Approved & Available Pro Drivers — Smart Nearby & Capability Matching (PUBLIC info ONLY — never PII!)
+    if any(w in q for w in ("driver", "dereva", "chauffeur", "hire", "pickup", "trip", "safari", "karibu", "nearby", "manual", "automatic")):
         try:
-            drivers = (
+            all_drivers = (
                 await db.execute(
                     select(DriverProfile)
                     .where(
@@ -143,16 +173,87 @@ async def build_live_rovanta_context(
                         DriverProfile.is_available.is_(True),
                     )
                     .order_by(desc(DriverProfile.rating_avg))
-                    .limit(5)
+                    .limit(25)
                 )
             ).scalars().all()
-            lines.append(f"- Approved & available Pro Drivers right now: {len(drivers)}")
-            for d in drivers:
+
+            ref_city = matched_city or ((current_user.city or "").lower() if current_user else None)
+            ref_coords = TANZANIA_CITY_COORDS.get(ref_city or "")
+            wants_manual = "manual" in q
+            wants_auto = "automatic" in q or "auto" in q
+
+            scored: list[tuple[float, float | None, DriverProfile]] = []
+            for d in all_drivers:
+                dist_km: float | None = None
+                if ref_coords and d.current_lat is not None and d.current_lng is not None:
+                    dist_km = _haversine_km(ref_coords[0], ref_coords[1], float(d.current_lat), float(d.current_lng))
+                city_match = bool(
+                    ref_city
+                    and (
+                        ref_city in (d.base_city or "").lower()
+                        or any(ref_city in str(area).lower() for area in (d.service_areas or []))
+                    )
+                )
+                trans = (d.transmission_capability or "BOTH").upper()
+                trans_ok = True
+                if wants_manual and trans not in ("MANUAL", "BOTH"):
+                    trans_ok = False
+                if wants_auto and trans not in ("AUTOMATIC", "BOTH"):
+                    trans_ok = False
+
+                score = float(d.rating_avg or 4.5) * 10.0 + min(int(d.years_experience or 0), 15)
+                if city_match:
+                    score += 40.0
+                if dist_km is not None:
+                    score += max(0.0, 35.0 - dist_km)
+                if trans_ok:
+                    score += 15.0
+                scored.append((score, dist_km, d))
+
+            scored.sort(key=lambda item: item[0], reverse=True)
+            top_drivers = scored[:5]
+
+            lines.append(
+                f"- Approved & available Pro Drivers right now: {len(all_drivers)}"
+                + (f" (ranked for {ref_city.title()})" if ref_city else "")
+            )
+            for _, dist_km, d in top_drivers:
                 cats = ", ".join(d.licence_categories or ["B"])
+                dist_txt = f" · ~{dist_km:.1f} km away (~{max(5, int(dist_km * 2.5))} min ETA)" if dist_km is not None else ""
                 lines.append(
-                    f"  * {d.display_name} ({d.base_city}) — {d.years_experience} yrs exp · Classes: {cats} · {d.transmission_capability} · Rating {d.rating_avg:.1f}/5 ({d.completed_bookings_count} trips)"
+                    f"  * {d.display_name} ({d.base_city}{dist_txt}) — {d.years_experience} yrs exp · Classes: {cats} · {d.transmission_capability} · Rating {d.rating_avg:.1f}/5 ({d.completed_bookings_count} trips)"
                 )
             quick_links.append({"label": "Hire a Pro Driver", "href": "/hire-driver"})
+        except Exception:
+            pass
+
+    # 2.5 Live Subscription Plans & Platform Commission Rates from DB
+    if any(w in q for w in ("plan", "pricing", "subscription", "commission", "fee", "bei", "kifurushi", "gharama", "kamisheni", "earn", "money")):
+        try:
+            plans = (
+                await db.execute(
+                    select(SubscriptionPlan)
+                    .where(SubscriptionPlan.is_active.is_(True))
+                    .order_by(SubscriptionPlan.monthly_price_tzs.asc())
+                    .limit(8)
+                )
+            ).scalars().all()
+            if plans:
+                lines.append("- Live Subscription Plans (TZS):")
+                for pl in plans:
+                    lines.append(
+                        f"  * {pl.name} ({pl.target_role}): TZS {int(pl.monthly_price_tzs):,}/month or TZS {int(pl.annual_price_tzs):,}/year"
+                    )
+            rules = (
+                await db.execute(
+                    select(CommissionRule).where(CommissionRule.is_active.is_(True)).limit(6)
+                )
+            ).scalars().all()
+            if rules:
+                lines.append(
+                    "- Live Commission Rules: "
+                    + "; ".join(f"{r.service_type}: {float(r.percentage_rate):.1f}%" for r in rules)
+                )
         except Exception:
             pass
 

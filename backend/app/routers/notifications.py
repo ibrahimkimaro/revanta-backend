@@ -1,6 +1,6 @@
 from uuid import UUID
 from fastapi import APIRouter, Depends, HTTPException
-from sqlalchemy import func, select, update
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.auth import get_current_user
@@ -106,6 +106,32 @@ async def mark_notification_read(
     return {"status": "ok"}
 
 
+@router.delete("/{notif_id}")
+async def delete_notification(
+    notif_id: UUID,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    await db.execute(
+        delete(Notification).where(
+            Notification.id == notif_id,
+            Notification.user_id == current_user.id,
+        )
+    )
+    await db.commit()
+    return {"status": "ok"}
+
+
+@router.delete("")
+async def clear_all_notifications(
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    await db.execute(delete(Notification).where(Notification.user_id == current_user.id))
+    await db.commit()
+    return {"status": "ok"}
+
+
 @router.post("/read-all")
 async def mark_all_read(
     db: AsyncSession = Depends(get_db),
@@ -116,5 +142,31 @@ async def mark_all_read(
         .where(Notification.user_id == current_user.id, Notification.is_read.is_(False))
         .values(is_read=True)
     )
+    await db.commit()
+    return {"status": "ok"}
+
+
+@router.delete("/{notif_id}")
+async def delete_notification(
+    notif_id: UUID,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    await db.execute(
+        delete(Notification).where(
+            Notification.id == notif_id,
+            Notification.user_id == current_user.id,
+        )
+    )
+    await db.commit()
+    return {"status": "ok"}
+
+
+@router.delete("")
+async def clear_all_notifications(
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    await db.execute(delete(Notification).where(Notification.user_id == current_user.id))
     await db.commit()
     return {"status": "ok"}

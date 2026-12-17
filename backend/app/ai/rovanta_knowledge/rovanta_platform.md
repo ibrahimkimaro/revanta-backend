@@ -52,3 +52,15 @@ ROVANTA includes real-time encrypted messaging (text, emoji reactions, file/imag
 
 ## Subscriptions & Monetization
 Basic marketplace access is free. Optional monthly & annual subscription plans exist for Professional Drivers, Individual Vehicle Owners, and Fleet/Business Owners. Platform commissions apply only to completed, payable bookings — never on rejected or unpaid requests.
+
+## Owner Public Fleet Storefront & QR Sharing
+Every vehicle owner can generate a shareable public storefront link (`/fleet/{username}`) and QR code directly from their Owner Dashboard. Anyone who scans the QR code or opens the link can browse all of that owner's available vehicles in Grid or List view, filter by category or price, and book directly.
+
+## Passkey (Face ID / Fingerprint), Cookies & Session Security
+- When signing in or creating an account with "Remember me" checked, users can enable **Face ID / Fingerprint Passkey login** (WebAuthn) for 1-tap biometric sign-in on future visits.
+- Users can customize **Cookies** (Essential Security, Experience Preferences for EN/SW language, TZS/USD currency, theme & city, and Location & AI Assistance for faster map GPS centering & nearby driver matching).
+- For account safety, sessions auto-lock after **15 minutes of inactivity** (with a 60-second "Stay In" warning) and a 24-hour absolute session limit.
+
+## Smart Media & Document Uploads
+- Vehicle photos and profile avatars open an interactive **Crop & Align** dialog that automatically compresses large phone photos into fast HD WebP (~150–240 KB) stored on Cloudflare R2 CDN.
+- Identity verification documents (NIDA, Driving Licence, Motor Insurance, LATRA) support JPG, PNG, WebP, and PDF (recommended ≤ 500 KB; photos auto-optimize for crisp text readability; PDFs up to 2 MB) and are encrypted at rest in private storage.
