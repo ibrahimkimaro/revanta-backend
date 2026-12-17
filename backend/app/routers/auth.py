@@ -1377,7 +1377,7 @@ async def passkey_login_options(
     }
 
 
-@router.post("/passkey/login-verify", response_model=TokenResponse)
+@router.post("/passkey/login-verify", response_model=AuthResponse)
 async def passkey_login_verify(
     payload: PasskeyLoginVerifyRequest,
     request: Request,
@@ -1422,14 +1422,16 @@ async def passkey_login_verify(
     if user.verification_status == "SUSPENDED":
         raise HTTPException(status_code=403, detail="This account is suspended. Contact ROVANTA support.")
 
-    token = create_access_token(user)
+    access_token, _sid, exp = await create_session_token(user)
     if payload.remember_me:
         await _set_remember_cookie(request, response, user)
     else:
         await _clear_remember_cookie(request, response)
 
-    return TokenResponse(
-        access_token=token,
+    return AuthResponse(
+        access_token=access_token,
         chat_token=generate_chat_token(user),
+        session_timeout_seconds=session_ttl_seconds(),
+        expires_at=exp,
         user=_serialize_user_public(user),
     )
