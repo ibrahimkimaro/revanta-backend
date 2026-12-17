@@ -53,7 +53,7 @@ ALLOWED_IMAGE_TYPES = {
     "image/webp": ".webp",
     "application/pdf": ".pdf",
 }
-MAX_FILE_BYTES = 8 * 1024 * 1024  # 8 MB
+MAX_FILE_BYTES = 2 * 1024 * 1024  # 2 MB hard cap (recommended <= 500 KB; photos auto-optimize client-side)
 DEFAULT_RETENTION_DAYS = 30
 PDPC_GUIDE_URL = "https://pdpc.go.tz/data-subject-rights/"
 
