@@ -1,6 +1,8 @@
 from pathlib import Path
 import secrets
 from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
+from fastapi.responses import Response
+import mimetypes
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -157,6 +159,38 @@ async def migrate_local_storage(
     if not current_user.is_admin:
         raise HTTPException(status_code=403, detail="Only administrators can migrate stored files.")
     return await storage_service.migrate_local_files()
+
+
+@router.get("/public/{object_key:path}")
+async def serve_public_media_proxy(object_key: str):
+    """
+    Fast cached public media proxy for R2/local public assets (uploads/vehicles/*, uploads/avatars/*, uploads/chat/*).
+    Guarantees images display even if a bucket's S3 API URL was stored instead of pub-xxx.r2.dev.
+    """
+    clean_key = object_key.lstrip("/")
+    if clean_key.startswith("uploads/vehicles/"):
+        purpose = "vehicle_image"
+    elif clean_key.startswith("uploads/avatars/"):
+        purpose = "avatar"
+    elif clean_key.startswith("uploads/chat/"):
+        purpose = "chat_attachment"
+    else:
+        raise HTTPException(status_code=403, detail="Only public media prefixes are served here.")
+
+    try:
+        data = await storage_service.get(clean_key, purpose)  # type: ignore[arg-type]
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail="Media file not found")
+
+    mime = mimetypes.guess_type(clean_key)[0] or "application/octet-stream"
+    return Response(
+        content=data,
+        media_type=mime,
+        headers={
+            "Cache-Control": "public, max-age=31536000, immutable",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
 
 
 CHAT_ALLOWED_TYPES = {

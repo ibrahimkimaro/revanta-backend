@@ -71,7 +71,12 @@ class StorageService:
         if missing:
             raise StorageError(f"R2 storage is missing configuration: {', '.join(missing)}")
         if settings.r2_public_bucket == settings.r2_private_bucket:
-            raise StorageError("R2 public and private buckets must be different")
+            pub_p = self._prefix("public")
+            priv_p = self._prefix("private")
+            if not pub_p or not priv_p or pub_p == priv_p:
+                raise StorageError(
+                    "When sharing one R2 bucket, R2_PUBLIC_PREFIX and R2_PRIVATE_PREFIX must be distinct folders (e.g. public-media and private-media)."
+                )
         if not settings.r2_public_base_url.startswith("https://"):
             raise StorageError("R2_PUBLIC_BASE_URL must use HTTPS")
 
@@ -83,6 +88,24 @@ class StorageService:
 
     def _bucket(self, visibility: Literal["public", "private"]) -> str:
         return settings.r2_public_bucket if visibility == "public" else settings.r2_private_bucket
+
+    def _prefix(self, visibility: Literal["public", "private"]) -> str:
+        raw = settings.r2_public_prefix if visibility == "public" else settings.r2_private_prefix
+        cleaned = raw.strip().strip("/")
+        if cleaned:
+            return cleaned
+        # Default folder isolation automatically when both buckets point to the same single bucket
+        if settings.r2_public_bucket and settings.r2_public_bucket == settings.r2_private_bucket:
+            return "public-media" if visibility == "public" else "private-media"
+        return ""
+
+    def _r2_key(self, key: str, visibility: Literal["public", "private"]) -> str:
+        prefix = self._prefix(visibility)
+        if not prefix:
+            return key
+        if key == prefix or key.startswith(f"{prefix}/"):
+            return key
+        return f"{prefix}/{key}"
 
     def _validated_key(self, key: str) -> str:
         path = PurePosixPath(key)
@@ -160,8 +183,9 @@ class StorageService:
 
     def _get_r2(self, key: str, purpose: StoragePurpose) -> bytes:
         visibility = self._visibility(purpose)
+        r2_key = self._r2_key(key, visibility)
         try:
-            response = self._client().get_object(Bucket=self._bucket(visibility), Key=key)
+            response = self._client().get_object(Bucket=self._bucket(visibility), Key=r2_key)
             return response["Body"].read()
         except ClientError as exc:
             code = str(exc.response.get("Error", {}).get("Code", ""))
@@ -203,7 +227,7 @@ class StorageService:
         try:
             self._client().put_object(
                 Bucket=self._bucket(visibility),
-                Key=key,
+                Key=self._r2_key(key, visibility),
                 Body=content,
                 ContentType=content_type,
                 CacheControl=(
@@ -270,7 +294,7 @@ class StorageService:
         if settings.storage_backend != "r2":
             raise StorageError(f"Unsupported storage backend: {settings.storage_backend}")
         try:
-            self._client().delete_object(Bucket=self._bucket(visibility), Key=key)
+            self._client().delete_object(Bucket=self._bucket(visibility), Key=self._r2_key(key, visibility))
         except BotoCoreError as exc:
             raise StorageError("R2 could not delete the file") from exc
         self._remove_local_legacy_copy(key, secure=visibility == "private")
@@ -289,7 +313,8 @@ class StorageService:
             raise StorageError(f"Unsupported storage backend: {settings.storage_backend}")
         if not settings.r2_public_base_url:
             raise StorageError("R2_PUBLIC_BASE_URL is required for public files")
-        return f"{settings.r2_public_base_url.rstrip('/')}/{quote(safe_key, safe='/')}"
+        r2_key = self._r2_key(safe_key, "public")
+        return f"{settings.r2_public_base_url.rstrip('/')}/{quote(r2_key, safe='/')}"
 
     async def migrate_local_files(self) -> dict[str, int]:
         """Copy legacy files to their configured buckets, then securely remove local copies."""

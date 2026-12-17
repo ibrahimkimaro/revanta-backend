@@ -52,6 +52,8 @@ class Settings(BaseSettings):
     r2_secret_access_key: str = ""
     r2_public_bucket: str = "rovanta-public-media"
     r2_private_bucket: str = "rovanta-private-files"
+    r2_public_prefix: str = ""
+    r2_private_prefix: str = ""
     r2_public_base_url: str = ""
 
     # ROVANTA Multi-Provider AI Engine (auto | ollama | huggingface | gemini)
