@@ -1140,8 +1140,13 @@ async def admin_review_verification_document(
                 )
                 if not has_blocker:
                     target_user.verification_status = "VERIFIED"
+                    target_user.owner_verification_status = "VERIFIED"
                     target_user.kyc_reviewed_at = now
                     target_user.kyc_review_note = doc.admin_note
+                if doc.doc_type == "nida" and doc.document_number and "*" not in doc.document_number:
+                    target_user.nida_or_passport = doc.document_number
+                if doc.doc_type == "driving_licence" and doc.document_number and "*" not in doc.document_number:
+                    target_user.driving_licence_no = doc.document_number
             elif payload.status in ("REJECTED", "EXPIRED", "SUSPENDED"):
                 target_user.verification_status = payload.status
                 target_user.kyc_reviewed_at = now
@@ -1150,7 +1155,7 @@ async def admin_review_verification_document(
                 target_user.verification_status = "PENDING_REVIEW"
                 target_user.kyc_review_note = doc.admin_note
 
-            # Synchronize DriverProfile eligibility if user is a professional driver
+            # Synchronize DriverProfile eligibility & details if user has a professional driver profile
             drv = (
                 await db.execute(select(DriverProfile).where(DriverProfile.user_id == target_user.id))
             ).scalar_one_or_none()
@@ -1158,10 +1163,38 @@ async def admin_review_verification_document(
                 if payload.status == "VERIFIED":
                     if doc.doc_type == "nida":
                         drv.identity_verified = True
-                    if doc.doc_type == "driving_licence" and doc.licence_categories:
-                        drv.licence_categories = doc.licence_categories
-                    if doc.doc_type == "driving_licence" and doc.expires_at:
-                        drv.licence_expiry_date = doc.expires_at
+                        drv.identity_doc_type = "NIDA"
+                        if doc.document_number and "*" not in doc.document_number:
+                            drv.identity_doc_number = doc.document_number
+                        if doc.image_path and not drv.identity_doc_front_path:
+                            drv.identity_doc_front_path = doc.image_path
+                        if doc.back_image_path and not drv.identity_doc_back_path:
+                            drv.identity_doc_back_path = doc.back_image_path
+                    if doc.doc_type == "driving_licence":
+                        if doc.document_number and "*" not in doc.document_number:
+                            drv.licence_number = doc.document_number
+                        if doc.licence_categories:
+                            drv.licence_categories = doc.licence_categories
+                        if doc.expires_at:
+                            drv.licence_expiry_date = doc.expires_at
+                        if doc.image_path and not drv.licence_photo_path:
+                            drv.licence_photo_path = doc.image_path
+                    # If both NIDA & Driving Licence are verified, mark DriverProfile APPROVED
+                    verified_types = {doc.doc_type}
+                    other_verified = (
+                        await db.execute(
+                            select(VerificationDocument.doc_type).where(
+                                VerificationDocument.user_id == target_user.id,
+                                VerificationDocument.doc_type.in_(["nida", "driving_licence"]),
+                                VerificationDocument.status == "VERIFIED",
+                            )
+                        )
+                    ).scalars().all()
+                    verified_types.update(other_verified)
+                    if "nida" in verified_types and "driving_licence" in verified_types:
+                        if drv.application_status in ("DRAFT", "SUBMITTED", "UNDER_REVIEW", "ADDITIONAL_INFORMATION_REQUIRED"):
+                            drv.application_status = "APPROVED"
+                            drv.verified_at = now
                 elif payload.status in ("REJECTED", "SUSPENDED", "EXPIRED"):
                     drv.application_status = payload.status
                     drv.is_available = False

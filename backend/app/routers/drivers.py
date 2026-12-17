@@ -22,6 +22,7 @@ from app.models import (
     DriverProfile,
     PlatformSetting,
     User,
+    VerificationDocument,
 )
 from app.routers.admin import require_admin
 from app.routers.uploads import _matches_magic
@@ -308,6 +309,8 @@ def _serialize_driver_full(prof: DriverProfile, include_admin_fields: bool = Fal
         "identity_doc_type": prof.identity_doc_type,
         "identity_doc_number": prof.identity_doc_number,
         "identity_verified": prof.identity_verified,
+        "nida_verification_status": getattr(prof, "_nida_status", "VERIFIED" if prof.identity_verified else "NOT_SUBMITTED"),
+        "licence_verification_status": getattr(prof, "_licence_status", "NOT_SUBMITTED"),
         "has_identity_front": bool(prof.identity_doc_front_path),
         "has_identity_back": bool(prof.identity_doc_back_path),
         "has_selfie_liveness": bool(prof.selfie_liveness_path),
@@ -357,6 +360,97 @@ def _serialize_driver_full(prof: DriverProfile, include_admin_fields: bool = Fal
     return data
 
 
+async def _sync_driver_profile_with_verifications(
+    db: AsyncSession, prof: DriverProfile, user: User
+) -> DriverProfile:
+    """Keep DriverProfile automatically synced with the same user's VerificationDocuments (NIDA & Driving Licence)."""
+    v_docs = (
+        await db.execute(
+            select(VerificationDocument)
+            .where(
+                VerificationDocument.user_id == user.id,
+                VerificationDocument.doc_type.in_(["nida", "driving_licence"]),
+            )
+            .order_by(desc(VerificationDocument.updated_at))
+        )
+    ).scalars().all()
+
+    nida_doc = next((d for d in v_docs if d.doc_type == "nida"), None)
+    lic_doc = next((d for d in v_docs if d.doc_type == "driving_licence"), None)
+
+    changed = False
+    # Always keep personal basics synced with the same User account
+    if user.avatar_url and not prof.profile_photo_url:
+        prof.profile_photo_url = user.avatar_url
+        changed = True
+    if user.date_of_birth and not prof.date_of_birth:
+        prof.date_of_birth = user.date_of_birth
+        changed = True
+    if user.residential_address and not prof.residential_address:
+        prof.residential_address = user.residential_address
+        changed = True
+
+    if nida_doc:
+        if nida_doc.document_number and "*" not in nida_doc.document_number and not prof.identity_doc_number:
+            prof.identity_doc_number = nida_doc.document_number
+            prof.identity_doc_type = "NIDA"
+            changed = True
+        if nida_doc.image_path and not prof.identity_doc_front_path:
+            prof.identity_doc_front_path = nida_doc.image_path
+            changed = True
+        if nida_doc.back_image_path and not prof.identity_doc_back_path:
+            prof.identity_doc_back_path = nida_doc.back_image_path
+            changed = True
+        if nida_doc.status == "VERIFIED" and not prof.identity_verified:
+            prof.identity_verified = True
+            changed = True
+    elif user.nida_or_passport and not prof.identity_doc_number:
+        prof.identity_doc_number = user.nida_or_passport
+        changed = True
+
+    if lic_doc:
+        if lic_doc.document_number and "*" not in lic_doc.document_number and not prof.licence_number:
+            prof.licence_number = lic_doc.document_number
+            changed = True
+        if lic_doc.expires_at and not prof.licence_expiry_date:
+            prof.licence_expiry_date = lic_doc.expires_at
+            changed = True
+        if lic_doc.licence_categories and not prof.licence_categories:
+            prof.licence_categories = lic_doc.licence_categories
+            changed = True
+        if lic_doc.image_path and not prof.licence_photo_path:
+            prof.licence_photo_path = lic_doc.image_path
+            changed = True
+    elif user.driving_licence_no and not prof.licence_number:
+        prof.licence_number = user.driving_licence_no
+        changed = True
+
+    # Auto-approve driver profile if both NIDA & Driving Licence are VERIFIED on the same user account
+    if (
+        nida_doc
+        and nida_doc.status == "VERIFIED"
+        and lic_doc
+        and lic_doc.status == "VERIFIED"
+        and prof.application_status in ("DRAFT", "SUBMITTED", "UNDER_REVIEW")
+    ):
+        prof.application_status = "APPROVED"
+        prof.verified_at = prof.verified_at or datetime.now(timezone.utc)
+        changed = True
+
+    if changed:
+        await db.commit()
+        await db.refresh(prof)
+        prof.user = user
+
+    setattr(
+        prof,
+        "_nida_status",
+        nida_doc.status if nida_doc else ("VERIFIED" if prof.identity_verified else "NOT_SUBMITTED"),
+    )
+    setattr(prof, "_licence_status", lic_doc.status if lic_doc else "NOT_SUBMITTED")
+    return prof
+
+
 async def _get_or_create_driver_profile(db: AsyncSession, user: User) -> DriverProfile:
     prof = (
         await db.execute(
@@ -366,7 +460,7 @@ async def _get_or_create_driver_profile(db: AsyncSession, user: User) -> DriverP
         )
     ).scalar_one_or_none()
     if prof:
-        return prof
+        return await _sync_driver_profile_with_verifications(db, prof, user)
     prof = DriverProfile(
         user_id=user.id,
         application_status="DRAFT",
@@ -390,7 +484,7 @@ async def _get_or_create_driver_profile(db: AsyncSession, user: User) -> DriverP
     await db.commit()
     await db.refresh(prof)
     prof.user = user
-    return prof
+    return await _sync_driver_profile_with_verifications(db, prof, user)
 
 
 # ==============================================================================
