@@ -64,3 +64,26 @@ Every vehicle owner can generate a shareable public storefront link (`/fleet/{us
 ## Smart Media & Document Uploads
 - Vehicle photos and profile avatars open an interactive **Crop & Align** dialog that automatically compresses large phone photos into fast HD WebP (~150–240 KB) stored on Cloudflare R2 CDN.
 - Identity verification documents (NIDA, Driving Licence, Motor Insurance, LATRA) support JPG, PNG, WebP, and PDF (recommended ≤ 500 KB; photos auto-optimize for crisp text readability; PDFs up to 2 MB) and are encrypted at rest in private storage.
+
+## Official Offices, Contact & Support Hours
+- **Dar es Salaam Office:** Masaki / Haile Selassie Rd, Dar es Salaam, Tanzania.
+- **Arusha Office:** Clock Tower / Sokoine Rd, Arusha, Tanzania.
+- **Support Hours:** 07:00 to 21:00 EAT (East Africa Time).
+- **Branded Support Email:** `support@rovanta.co.tz`
+- **WhatsApp & Voice Support:** `+255 628 726 374`
+
+## What If Something Goes Wrong? (Incident & Protection Playbooks — `/legal/protection`)
+1. **Vehicle Breakdown During a Trip:** Renter pulls over safely and alerts the owner in ROVANTA private chat within 0–15 minutes. Owner dispatches roadside aid or a comparable replacement within 1–4 hours. ROVANTA logs downtime for fair pro-rata day adjustment.
+2. **Road Accident or Damage:** Prioritize passenger safety, report immediately to Tanzania Traffic Police (PF3) and alert the owner within 1 hour. Owner files a commercial insurance claim backed by ROVANTA's SHA-256 signed digital agreement and before/after inspection photos.
+3. **Owner Cancels a Confirmed Booking (First-Booking Protection):** Renter reports via trip page or WhatsApp (`+255 628 726 374`). Within 2 hours ROVANTA helps match a comparable verified vehicle at no extra platform fee, or mediates direct refund resolution within 24–48 hours using the confirmed QR receipt.
+4. **Late Tanzania Police e-Fine After Return:** Owner has a 14-day post-return reconciliation window to upload the official TMS ticket with date/timestamp. ROVANTA cross-checks it against the server-locked 6-digit PIN rental window so renters only pay verified fines incurred during their active trip.
+
+## Owner Earnings Formula (Transparent Math — `/#calculator`)
+- `Gross = Daily Rate × Booked Days per Month`
+- `Net = Gross − (Platform Booking Fee % × Gross) − Monthly Plan Fee`
+- Plans: **Starter Owner** (Free, 10% booking fee, up to 2 vehicles), **Fleet Pro** (TZS 149,000/month, 6% booking fee, up to 20 vehicles), **Enterprise & LPO** (TZS 490,000/month, 3% booking fee, unlimited vehicles).
+
+## Honesty & Accuracy Rules for ROVANTA AI
+- Never invent fake reviews, fake partner logos, fake certifications, or unverified user/booking numbers.
+- Avoid exposing internal backend technology names (such as Elixir Phoenix) in customer-facing explanations; describe user benefits like "private live in-app chat and calls".
+- Always direct users to `/legal` (Terms, PDPA 2022 Privacy, Refunds, Insurance) and `/legal/protection` ("What if something goes wrong?") when they ask about safety, disputes, or legal policies.
