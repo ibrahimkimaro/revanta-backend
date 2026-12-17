@@ -154,9 +154,9 @@ async def build_live_rovanta_context(
         )
         if matched_categories or any(w in q for w in vehicle_intent_words):
             href = (
-                f"/explore?category={quote(matched_categories[0])}"
-                if matched_categories
-                else ("/renter" if current_user else "/#fleet")
+                "/renter?tab=discover"
+                if current_user
+                else (f"/explore?category={quote(matched_categories[0])}" if matched_categories else "/#fleet")
             )
             quick_links.append({"label": "Browse Vehicles", "href": href})
     except Exception:
@@ -223,7 +223,12 @@ async def build_live_rovanta_context(
                 lines.append(
                     f"  * {d.display_name} ({d.base_city}{dist_txt}) — {d.years_experience} yrs exp · Classes: {cats} · {d.transmission_capability} · Rating {d.rating_avg:.1f}/5 ({d.completed_bookings_count} trips)"
                 )
-            quick_links.append({"label": "Hire a Pro Driver", "href": "/hire-driver"})
+            hire_href = (
+                "/driver?tab=hire_driver"
+                if current_user and current_user.account_type == "driver"
+                else ("/renter?tab=hire_driver" if current_user else "/hire-driver")
+            )
+            quick_links.append({"label": "Hire a Pro Driver", "href": hire_href})
         except Exception:
             pass
 

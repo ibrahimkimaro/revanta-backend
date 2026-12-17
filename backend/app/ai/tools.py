@@ -47,6 +47,20 @@ def _search_tokens(text: str) -> list[str]:
     )
 
 
+def _portal_hire_driver_href(current_user: User | None) -> str:
+    if current_user is None:
+        return "/hire-driver"
+    if current_user.account_type == "driver":
+        return "/driver?tab=hire_driver"
+    return "/renter?tab=hire_driver"
+
+
+def _portal_vehicle_href(slug: str | None, current_user: User | None) -> str:
+    if current_user is not None:
+        return f"/renter/vehicles/{slug}" if slug else "/renter?tab=discover"
+    return f"/cars/{slug}" if slug else "/#fleet"
+
+
 def _a2ui_surface(surface_id: str, components: list[dict[str, Any]], data_model: dict[str, Any] | None = None) -> list[dict[str, Any]]:
     """Build standard A2UI declarative message bundle (createSurface + updateComponents + updateDataModel)."""
     msgs: list[dict[str, Any]] = [
@@ -307,7 +321,7 @@ async def execute_agent_tool(
                             "fuelType": v.fuel_type,
                             "verified": bool(v.is_verified),
                             "imageUrl": img,
-                            "actionHref": f"/vehicles/{v.slug}" if v.slug else (f"/renter" if current_user else "/#fleet"),
+                            "actionHref": _portal_vehicle_href(v.slug, current_user),
                             "actionLabel": "View & Book",
                         },
                     }
@@ -451,7 +465,7 @@ async def execute_agent_tool(
                             "transmission": d.transmission_capability,
                             "licenceCategories": d.licence_categories or ["B"],
                             "languages": d.languages or ["English", "Swahili"],
-                            "actionHref": "/hire-driver",
+                            "actionHref": _portal_hire_driver_href(current_user),
                             "actionLabel": "Hire Driver",
                         },
                     }
@@ -491,7 +505,7 @@ async def execute_agent_tool(
                     "title": "No available Pro Drivers matched that filter right now",
                     "description": "Open Hire a Driver to request automatic matching across Tanzania or schedule a future pickup.",
                     "actionLabel": "Open Hire a Driver",
-                    "actionHref": "/hire-driver",
+                    "actionHref": _portal_hire_driver_href(current_user),
                 },
             }
         ]
@@ -684,7 +698,7 @@ async def execute_agent_tool(
                     "title": f"No Pro Drivers found within {int(radius_km)} km of {loc_q or 'your location'}",
                     "description": "Open Hire a Driver to request automatic driver matching or schedule a trip.",
                     "actionLabel": "Open Hire a Driver",
-                    "actionHref": "/hire-driver",
+                    "actionHref": _portal_hire_driver_href(current_user),
                 },
             }
         ]))
@@ -708,7 +722,7 @@ async def execute_agent_tool(
                     "durationMin": route["duration_min"],
                     "provider": route["provider"],
                     "actionLabel": "Open on Map / Hire Driver",
-                    "actionHref": "/hire-driver",
+                    "actionHref": _portal_hire_driver_href(current_user),
                 },
             }
         ]

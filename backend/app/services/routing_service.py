@@ -163,26 +163,34 @@ async def calculate_route(points: list[tuple[float, float]]) -> dict[str, Any]:
         except Exception:
             pass
 
-    # 2. Try free OpenStreetMap OSRM public routing server (real road geometry!)
+    # 2. Try free OpenStreetMap OSRM public routing server (real road geometry + shortest-path selection)
     try:
         coord_str = ";".join(f"{lng},{lat}" for lat, lng in points)
         osrm_url = f"{settings.osrm_base_url.rstrip('/')}/route/v1/driving/{coord_str}"
-        async with httpx.AsyncClient(timeout=5.0) as client:
+        async with httpx.AsyncClient(timeout=6.0) as client:
             resp = await client.get(
                 osrm_url,
-                params={"overview": "full", "geometries": "geojson"},
+                params={
+                    "overview": "full",
+                    "geometries": "geojson",
+                    "alternatives": "true",
+                    "steps": "false",
+                },
             )
             if resp.status_code == 200:
                 data = resp.json()
                 routes = data.get("routes") or []
                 if routes:
-                    r0 = routes[0]
+                    # Shortest-path selection: choose the minimum-distance drivable road route
+                    shortest = min(routes, key=lambda r: float(r.get("distance", 1e12)))
                     return {
-                        "distance_km": round(float(r0.get("distance", 0)) / 1000.0, 2),
-                        "duration_min": max(1, int(round(float(r0.get("duration", 0)) / 60.0))),
-                        "geometry": r0.get("geometry")
+                        "distance_km": round(float(shortest.get("distance", 0)) / 1000.0, 2),
+                        "duration_min": max(1, int(round(float(shortest.get("duration", 0)) / 60.0))),
+                        "geometry": shortest.get("geometry")
                         or {"type": "LineString", "coordinates": [[lng, lat] for lat, lng in points]},
-                        "provider": "osrm_osm",
+                        "provider": "osrm_shortest_path",
+                        "algorithm": "shortest_path",
+                        "alternatives_evaluated": len(routes),
                     }
     except Exception:
         pass
@@ -197,6 +205,8 @@ async def calculate_route(points: list[tuple[float, float]]) -> dict[str, Any]:
         "duration_min": dur_min,
         "geometry": {"type": "LineString", "coordinates": [[lng, lat] for lat, lng in points]},
         "provider": "haversine_estimate",
+        "algorithm": "shortest_path",
+        "alternatives_evaluated": 1,
     }
 
 
