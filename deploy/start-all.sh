@@ -2,6 +2,7 @@
 set -euo pipefail
 
 PUBLIC_PORT="${PORT:-10000}"
+export PYTHONUNBUFFERED=1
 echo "[rovanta] Booting all-in-one backend on port ${PUBLIC_PORT}..."
 
 # 1. Start embedded Redis automatically if external REDIS_URL is not configured
@@ -20,11 +21,11 @@ export CHAT_SECRET_KEY="${CHAT_SECRET_KEY:-${SECRET_KEY}}"
 # 3. Render Nginx config for Render's dynamic $PORT
 sed "s/__PORT__/${PUBLIC_PORT}/g" /etc/nginx/nginx.conf.template > /etc/nginx/nginx.conf
 
-# 4. Start FastAPI backend on 127.0.0.1:8000
+# 4. Start FastAPI backend on 127.0.0.1:8000 (with live unbuffered access logs)
 echo "[rovanta] Starting FastAPI backend on 127.0.0.1:8000..."
 (
   cd /app/backend
-  exec /opt/venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8000
+  exec /opt/venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8000 --access-log --log-level info
 ) &
 FASTAPI_PID=$!
 
@@ -36,8 +37,15 @@ echo "[rovanta] Starting Elixir Phoenix realtime-chat on 127.0.0.1:4000..."
 ) &
 PHOENIX_PID=$!
 
-# 6. Wait briefly for FastAPI & Phoenix to bind, then run Nginx in foreground
-sleep 2
+# 6. Wait for FastAPI to pass /health (up to 30s) so Nginx never serves a startup 502
+echo "[rovanta] Waiting for FastAPI to become ready..."
+for i in $(seq 1 30); do
+  if curl -sf http://127.0.0.1:8000/health >/dev/null 2>&1; then
+    echo "[rovanta] FastAPI is ready after ${i}s!"
+    break
+  fi
+  sleep 1
+done
 echo "[rovanta] Starting Nginx router on 0.0.0.0:${PUBLIC_PORT}..."
 trap 'kill -TERM "$FASTAPI_PID" "$PHOENIX_PID" 2>/dev/null || true' TERM INT
 
