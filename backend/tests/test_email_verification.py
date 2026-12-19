@@ -684,6 +684,64 @@ def test_resend_auth_failure_is_not_retried(resend_server):
     _run(scenario)
 
 
+def test_resend_unverified_domain_403_is_reported_as_domain_error(resend_server):
+    resend_server.enqueue(
+        403,
+        {
+            "statusCode": 403,
+            "name": "validation_error",
+            "message": "The gmail.com domain is not verified. Please, add and verify your domain on https://resend.com/domains",
+        },
+    )
+
+    async def scenario():
+        async with _api_client() as (client, emails):
+            email = _unique_email()
+            challenge = await _register(client, emails, email)
+            assert challenge["delivery_accepted"] is False
+            assert challenge["delivery_error_code"] == "resend_domain_not_verified"
+            assert "not verified" in (challenge["delivery_error"] or "").lower()
+            with resend_server.lock:
+                attempts = [
+                    request
+                    for request in resend_server.requests
+                    if isinstance(request.get("payload"), dict)
+                    and email in _payload_to_list(request["payload"])
+                ]
+            assert len(attempts) == 1
+
+    _run(scenario)
+
+
+def test_resend_test_sender_restriction_403_is_reported_separately(resend_server):
+    resend_server.enqueue(
+        403,
+        {
+            "statusCode": 403,
+            "name": "validation_error",
+            "message": "You can only send testing emails to your own email address (owner@example.org). To send emails to other recipients, please verify a domain at resend.com/domains, and change the `from` address to an email using this domain.",
+        },
+    )
+
+    async def scenario():
+        async with _api_client() as (client, emails):
+            email = _unique_email()
+            challenge = await _register(client, emails, email)
+            assert challenge["delivery_accepted"] is False
+            assert challenge["delivery_error_code"] == "resend_test_sender_restricted"
+            assert "test sender" in (challenge["delivery_error"] or "").lower()
+            with resend_server.lock:
+                attempts = [
+                    request
+                    for request in resend_server.requests
+                    if isinstance(request.get("payload"), dict)
+                    and email in _payload_to_list(request["payload"])
+                ]
+            assert len(attempts) == 1
+
+    _run(scenario)
+
+
 def test_invalid_email_addresses_are_rejected_without_contacting_resend(resend_server):
     async def scenario():
         async with _api_client() as (client, emails):

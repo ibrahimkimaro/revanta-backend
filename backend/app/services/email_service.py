@@ -72,6 +72,8 @@ def email_failure_code(error: str | None) -> str | None:
     mapping = {
         "RESEND_API_KEY and RESEND_FROM_EMAIL not configured": "resend_not_configured",
         "Resend authentication failed": "resend_auth_failed",
+        "Resend domain not verified": "resend_domain_not_verified",
+        "Resend test sender restricted": "resend_test_sender_restricted",
         "Resend rate limit exceeded": "resend_rate_limited",
         "Resend rejected recipient": "invalid_email_address",
         "Resend rejected request": "resend_rejected",
@@ -90,6 +92,8 @@ def email_failure_code(error: str | None) -> str | None:
     if error in {
         "resend_not_configured",
         "resend_auth_failed",
+        "resend_domain_not_verified",
+        "resend_test_sender_restricted",
         "resend_rate_limited",
         "resend_rejected",
         "resend_delivery_failed",
@@ -317,14 +321,39 @@ def _classify_resend_response(response: httpx.Response) -> tuple[str, bool, floa
     name = str(data.get("name") or "").lower()
     message = " ".join(str(data.get("message") or "").lower().split())
 
-    if status_code in (401, 403) or name in {"missing_api_key", "invalid_api_key", "restricted_api_key"}:
+    response_text = " ".join(text for text in (name, message) if text)
+
+    # Resend returns 403 for non-auth causes too (unverified sender domain, test-sender restrictions).
+    if (
+        status_code == 401
+        or name in {"missing_api_key", "invalid_api_key", "restricted_api_key"}
+        or (
+            status_code == 403
+            and any(token in response_text for token in ("api key", "unauthorized", "authentication", "permission"))
+        )
+    ):
         return "Resend authentication failed", False, None
     if status_code == 429 or name == "rate_limit_exceeded":
         return "Resend rate limit exceeded", True, retry_after
-    if status_code in (400, 422) or name == "validation_error":
-        recipient_text = " ".join(text for text in (name, message) if text)
-        if any(token in recipient_text for token in ("`to`", " to ", "recipient", "email address")) and any(
-            word in recipient_text for word in ("invalid", "not valid", "missing", "required")
+    if status_code in (400, 403, 422) or name in {"validation_error", "invalid_from_address", "invalid_from_domain"}:
+        if any(
+            token in response_text
+            for token in ("only send testing emails", "own email address", "testing emails to your own")
+        ):
+            return "Resend test sender restricted", False, None
+        if any(
+            token in response_text
+            for token in (
+                "domain is not verified",
+                "domain not verified",
+                "verify your domain",
+                "verify a domain",
+                "verify your sending domain",
+            )
+        ):
+            return "Resend domain not verified", False, None
+        if any(token in response_text for token in ("`to`", " to ", "recipient", "email address")) and any(
+            word in response_text for word in ("invalid", "not valid", "missing", "required", "not allowed")
         ):
             return "Resend rejected recipient", False, None
         return "Resend rejected request", False, None

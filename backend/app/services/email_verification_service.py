@@ -173,11 +173,20 @@ _EMAIL_FAILURE_MESSAGES = {
     "resend_auth_failed": (
         "The email provider rejected the server credentials. Check the Resend API key configuration, then resend."
     ),
+    "resend_domain_not_verified": (
+        "Resend rejected the sender address because its domain is not verified. Add and verify the sending "
+        "domain at resend.com/domains, set RESEND_FROM_EMAIL to an address on that verified domain, then resend."
+    ),
+    "resend_test_sender_restricted": (
+        "Resend's test sender only delivers to the Resend account owner's email. Verify your own domain in "
+        "Resend, set RESEND_FROM_EMAIL to an address on that domain, then resend."
+    ),
     "resend_rate_limited": (
         "Email delivery is temporarily rate limited. Please wait a moment and resend."
     ),
     "resend_rejected": (
-        "The email request was rejected by the provider. Check your email address and resend."
+        "Resend rejected the email request. Check that RESEND_FROM_EMAIL uses a verified domain and that the "
+        "recipient address is valid, then resend."
     ),
     "resend_delivery_failed": (
         "The email could not be delivered right now. Check your email address and try resending."
