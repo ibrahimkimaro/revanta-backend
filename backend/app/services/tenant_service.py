@@ -14,12 +14,18 @@ from app.models import Booking, Business, BusinessMember, User, Vehicle
 
 BUSINESS_ROLES = ("OWNER", "ADMIN", "MANAGER", "BOOKING_AGENT", "FINANCE", "STAFF")
 
+SECURE_TOKEN_ALPHABET = "23456789abcdefghjkmnpqrstuvwxyz"
+
 BUSINESS_CATEGORIES = (
     "vehicle_rental",
     "tour_operator",
     "chauffeur_fleet",
     "moving_logistics",
     "mixed_mobility",
+    "chauffeur_service",
+    "transport_moving",
+    "safari_tours",
+    "fleet_agency",
 )
 
 ROLE_PERMISSIONS: dict[str, set[str]] = {
@@ -67,9 +73,68 @@ ROLE_PERMISSIONS: dict[str, set[str]] = {
 }
 
 
-def slugify_business_name(name: str) -> str:
-    base = re.sub(r"[^a-z0-9]+", "-", (name or "business").lower()).strip("-")[:50] or "business"
-    return f"{base}-{secrets.token_hex(2)}"
+def _secure_slug_token(length: int = 6) -> str:
+    return "".join(secrets.choice(SECURE_TOKEN_ALPHABET) for _ in range(length))
+
+
+def _norm_slug(text: str | None) -> str:
+    return re.sub(r"[^a-z0-9]+", "-", (text or "").strip().lower()).strip("-")
+
+
+def is_personal_identity_leak(candidate: str | None, user: User | None) -> bool:
+    """
+    Returns True if a business name or URL slug exposes the owner's personal
+    full name, personal account username, or personal email local-part.
+    """
+    if not candidate or not user:
+        return False
+    cand = _norm_slug(candidate)
+    if not cand:
+        return False
+
+    personal_tokens: set[str] = set()
+    if user.full_name:
+        fn = _norm_slug(user.full_name)
+        if len(fn) >= 3:
+            personal_tokens.add(fn)
+    if user.username:
+        un = _norm_slug(user.username)
+        if len(un) >= 3:
+            personal_tokens.add(un)
+            # Strip trailing 4-hex signup suffix (e.g. ibrahim-kimaro-58ae -> ibrahim-kimaro)
+            stripped_un = re.sub(r"-[0-9a-f]{4}$", "", un)
+            if len(stripped_un) >= 3:
+                personal_tokens.add(stripped_un)
+    if user.email and "@" in user.email:
+        em = _norm_slug(user.email.split("@", 1)[0])
+        if len(em) >= 3:
+            personal_tokens.add(em)
+
+    # Compare against candidate and candidate without trailing short hex/token
+    cand_base = re.sub(r"-[a-z0-9]{4,8}$", "", cand)
+    for tok in personal_tokens:
+        if cand == tok or cand_base == tok or cand.startswith(f"{tok}-"):
+            return True
+    return False
+
+
+def slugify_business_name(
+    name: str,
+    user: User | None = None,
+    city: str | None = None,
+) -> str:
+    """
+    Build a secure, non-enumerable company storefront slug:
+    `<company-slug>-<6-char-crypto-token>` — never exposing the user's personal name.
+    """
+    token = _secure_slug_token(6)
+    if not name or is_personal_identity_leak(name, user):
+        city_slug = _norm_slug(city or (user.city if user else None) or "tz")[:20] or "tz"
+        return f"{city_slug}-mobility-{_secure_slug_token(8)}"
+    base = _norm_slug(name)[:42] or "company"
+    # Strip any trailing random token before appending fresh secure token
+    base = re.sub(r"-[0-9a-f]{4}$", "", base) or "company"
+    return f"{base}-{token}"
 
 
 def effective_member_permissions(role: str, custom_permissions: list[str] | None = None) -> set[str]:
@@ -158,10 +223,56 @@ async def get_authorized_business_ids(
     return [m.business_id for m in memberships if member_has_permission(m, permission)]
 
 
+async def sanitize_business_identity_if_personal(
+    db: AsyncSession,
+    biz: Business,
+    owner: User | None,
+) -> bool:
+    """
+    Auto-heal legacy businesses whose public slug or default name leaked the
+    owner's personal full_name / username (e.g. `/b/ibrahim-kimaro-58ae`).
+    Returns True if updated.
+    """
+    if not owner or biz.owner_user_id != owner.id:
+        return False
+
+    changed = False
+    has_distinct_company_on_user = bool(
+        owner.business_name
+        and owner.business_name.strip()
+        and not is_personal_identity_leak(owner.business_name, owner)
+    )
+
+    if is_personal_identity_leak(biz.name, owner):
+        if has_distinct_company_on_user:
+            biz.name = owner.business_name.strip()  # type: ignore[union-attr]
+        else:
+            city_label = (biz.city or owner.city or "Tanzania").strip()
+            biz.name = f"{city_label} Mobility Services"
+        changed = True
+
+    if is_personal_identity_leak(biz.slug, owner):
+        for _ in range(5):
+            candidate = slugify_business_name(biz.name, owner, biz.city)
+            clash = (
+                await db.execute(
+                    select(Business.id).where(Business.slug == candidate, Business.id != biz.id)
+                )
+            ).scalar_one_or_none()
+            if not clash:
+                biz.slug = candidate
+                changed = True
+                break
+
+    if changed:
+        await db.flush()
+    return changed
+
+
 async def ensure_owner_default_business(db: AsyncSession, user: User) -> Business:
     """
     Ensure a vehicle owner / business user has a default Business tenant + OWNER membership.
-    Idempotent and backward-compatible with legacy single-owner accounts.
+    Never exposes the user's personal name or personal username in the public B2B URL.
     """
     existing = (
         await db.execute(
@@ -172,6 +283,7 @@ async def ensure_owner_default_business(db: AsyncSession, user: User) -> Busines
         )
     ).scalar_one_or_none()
     if existing:
+        await sanitize_business_identity_if_personal(db, existing, user)
         # Ensure OWNER membership row exists
         mem = await get_membership(db, existing.id, user.id)
         if not mem:
@@ -187,12 +299,21 @@ async def ensure_owner_default_business(db: AsyncSession, user: User) -> Busines
             await db.flush()
         return existing
 
-    biz_name = (user.business_name or user.full_name or user.username or "MyRydeLink Partner").strip()
-    base_slug = re.sub(r"[^a-z0-9]+", "-", (user.username or biz_name).lower()).strip("-")[:50] or "fleet"
-    slug_taken = (
-        await db.execute(select(Business.id).where(Business.slug == base_slug))
-    ).scalar_one_or_none()
-    slug = f"{base_slug}-{secrets.token_hex(2)}" if slug_taken else base_slug
+    city = (user.city or "Dar es Salaam").strip()
+    raw_company = (user.business_name or "").strip()
+    if raw_company and not is_personal_identity_leak(raw_company, user):
+        biz_name = raw_company
+    else:
+        biz_name = f"{city} Mobility Services"
+
+    slug = slugify_business_name(biz_name, user, city)
+    for _ in range(5):
+        slug_taken = (
+            await db.execute(select(Business.id).where(Business.slug == slug))
+        ).scalar_one_or_none()
+        if not slug_taken:
+            break
+        slug = slugify_business_name(biz_name, user, city)
 
     biz = Business(
         slug=slug,
@@ -203,8 +324,8 @@ async def ensure_owner_default_business(db: AsyncSession, user: User) -> Busines
         contact_email=user.email,
         contact_phone=user.phone,
         whatsapp_number=user.phone,
-        city=user.city or "Dar es Salaam",
-        operating_locations=[user.city or "Dar es Salaam"],
+        city=city,
+        operating_locations=[city],
         marketplace_enabled=True,
         payment_model="agency",
         verification_status=user.owner_verification_status or user.verification_status or "UNVERIFIED",

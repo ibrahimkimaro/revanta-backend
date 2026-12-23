@@ -26,7 +26,9 @@ from app.services.tenant_service import (
     BUSINESS_ROLES,
     effective_member_permissions,
     ensure_owner_default_business,
+    is_personal_identity_leak,
     require_business_access,
+    sanitize_business_identity_if_personal,
     slugify_business_name,
 )
 
@@ -50,6 +52,8 @@ class BusinessCreateRequest(BaseModel):
 
 class BusinessUpdateRequest(BaseModel):
     name: str | None = Field(default=None, min_length=2, max_length=200)
+    slug: str | None = Field(default=None, max_length=90)
+    regenerate_secure_slug: bool | None = None
     category: str | None = Field(default=None, max_length=60)
     logo_url: str | None = Field(default=None, max_length=500)
     description: str | None = Field(default=None, max_length=2000)
@@ -171,6 +175,14 @@ async def list_my_businesses(
             )
         ).scalars().all()
 
+    sanitized_any = False
+    for m in memberships:
+        if m.business is not None and m.business.owner_user_id == current_user.id:
+            if await sanitize_business_identity_if_personal(db, m.business, current_user):
+                sanitized_any = True
+    if sanitized_any:
+        await db.commit()
+
     return {
         "businesses": [
             _serialize_business(m.business, m)
@@ -194,17 +206,32 @@ async def create_business(
         category = "vehicle_rental"
 
     raw_slug = payload.slug.strip().lower() if payload.slug else ""
+    if is_personal_identity_leak(payload.name, current_user):
+        raise HTTPException(
+            status_code=400,
+            detail="Please enter your Company / Brand Name rather than your personal account name.",
+        )
     if raw_slug:
-        clean_slug = re.sub(r"[^a-z0-9-]+", "-", raw_slug).strip("-")[:80]
-        if len(clean_slug) < 3:
-            raise HTTPException(status_code=400, detail="Business slug must be at least 3 characters.")
+        clean_base = re.sub(r"[^a-z0-9-]+", "-", raw_slug).strip("-")[:56]
+        if len(clean_base) < 3:
+            raise HTTPException(status_code=400, detail="Company URL handle must be at least 3 characters.")
+        if is_personal_identity_leak(clean_base, current_user):
+            raise HTTPException(
+                status_code=400,
+                detail="For your privacy and security, your public B2B URL must use your Company Name rather than your personal name.",
+            )
+        # Ensure cryptographic suffix if not already token-suffixed
+        if not re.search(r"-[a-z0-9]{6,8}$", clean_base):
+            clean_slug = slugify_business_name(clean_base, current_user, payload.city)
+        else:
+            clean_slug = clean_base
         exists = (
             await db.execute(select(Business.id).where(Business.slug == clean_slug))
         ).scalar_one_or_none()
         if exists:
-            raise HTTPException(status_code=409, detail="This business subdomain slug is already taken.")
+            clean_slug = slugify_business_name(clean_base, current_user, payload.city)
     else:
-        clean_slug = slugify_business_name(payload.name)
+        clean_slug = slugify_business_name(payload.name, current_user, payload.city)
 
     biz = Business(
         slug=clean_slug,
@@ -324,6 +351,10 @@ async def get_business_details(
 ):
     """Tenant-isolated business details & analytics summary."""
     biz, member = await require_business_access(db, current_user, business_id)
+    if biz.owner_user_id == current_user.id:
+        if await sanitize_business_identity_if_personal(db, biz, current_user):
+            await db.commit()
+            await db.refresh(biz)
 
     vehicles_count = (
         await db.execute(select(func.count(Vehicle.id)).where(Vehicle.business_id == biz.id))
@@ -367,9 +398,74 @@ async def update_business(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    """Update business profile, marketplace participation, payment model, or website settings."""
+    """Update business profile, company storefront URL slug, marketplace mode, or website settings."""
     biz, member = await require_business_access(db, current_user, business_id, "business:manage")
     updates = payload.model_dump(exclude_unset=True)
+
+    owner_user = (
+        current_user
+        if biz.owner_user_id == current_user.id
+        else (await db.execute(select(User).where(User.id == biz.owner_user_id))).scalar_one_or_none()
+    )
+
+    if "name" in updates and updates["name"]:
+        next_name = updates["name"].strip()
+        if is_personal_identity_leak(next_name, owner_user):
+            raise HTTPException(
+                status_code=400,
+                detail="For security and brand privacy, please use your Company / Business Name instead of your personal full name.",
+            )
+        updates["name"] = next_name
+        # Keep owner.business_name in sync when primary owner updates company name
+        if owner_user and biz.owner_user_id == owner_user.id:
+            owner_user.business_name = next_name
+
+    requested_slug = updates.pop("slug", None)
+    regen_slug = bool(updates.pop("regenerate_secure_slug", False))
+    target_company_name = updates.get("name") or biz.name
+    target_city = updates.get("city") or biz.city
+
+    if requested_slug is not None and str(requested_slug).strip():
+        raw_base = re.sub(r"[^a-z0-9-]+", "-", str(requested_slug).strip().lower()).strip("-")[:56]
+        if len(raw_base) < 3:
+            raise HTTPException(status_code=400, detail="Company URL handle must be at least 3 characters.")
+        if is_personal_identity_leak(raw_base, owner_user):
+            raise HTTPException(
+                status_code=400,
+                detail="Security policy: public B2B URL cannot contain the owner's personal account name. Use your Company Name instead.",
+            )
+        # Strip trailing old 6-8 char token if rotating, or preserve/attach secure token
+        stripped_base = re.sub(r"-[23456789abcdefghjkmnpqrstuvwxyz]{6,8}$", "", raw_base) or raw_base
+        if regen_slug or not re.search(r"-[23456789abcdefghjkmnpqrstuvwxyz]{6,8}$", raw_base):
+            next_slug = slugify_business_name(stripped_base, owner_user, target_city)
+        else:
+            next_slug = raw_base
+        clash = (
+            await db.execute(
+                select(Business.id).where(Business.slug == next_slug, Business.id != biz.id)
+            )
+        ).scalar_one_or_none()
+        if clash:
+            next_slug = slugify_business_name(stripped_base, owner_user, target_city)
+        biz.slug = next_slug
+    elif regen_slug or (
+        "name" in updates
+        and (
+            "-mobility-" in (biz.slug or "")
+            or is_personal_identity_leak(biz.slug, owner_user)
+        )
+    ):
+        # Automatically upgrade default/generic slug to the new Company Name + secure token
+        for _ in range(5):
+            candidate = slugify_business_name(target_company_name, owner_user, target_city)
+            clash = (
+                await db.execute(
+                    select(Business.id).where(Business.slug == candidate, Business.id != biz.id)
+                )
+            ).scalar_one_or_none()
+            if not clash:
+                biz.slug = candidate
+                break
 
     if "custom_domain" in updates and updates["custom_domain"]:
         clean_dom = updates["custom_domain"].strip().lower()
@@ -623,7 +719,6 @@ async def get_public_business_storefront(
         "drivers": [
             {
                 "id": str(d.id),
-                "user_id": str(d.user_id),
                 "display_name": d.display_name,
                 "profile_photo_url": d.profile_photo_url,
                 "city": d.base_city or biz.city,
@@ -641,13 +736,11 @@ async def get_public_business_storefront(
             {
                 "id": str(v.id),
                 "slug": v.slug,
-                "owner_id": str(v.owner_id),
                 "business_id": str(v.business_id) if v.business_id else str(biz.id),
                 "title": v.title,
                 "make": v.make,
                 "model": v.model,
                 "year": v.year,
-                "plate_number": v.plate_number,
                 "category": v.category,
                 "transmission": v.transmission,
                 "fuel_type": v.fuel_type,
