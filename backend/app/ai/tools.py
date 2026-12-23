@@ -1,5 +1,5 @@
 """
-MyRydeLink Intelligent Agent Database Tools + Declarative A2UI (a2ui.org) Surface Builders.
+RideFlare Intelligent Agent Database Tools + Declarative A2UI (a2ui.org) Surface Builders.
 
 Every tool:
 - Queries live PostgreSQL directly (strictly scoped to current_user.id for personal data; never leaks PII).
@@ -92,7 +92,7 @@ AGENT_TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "search_vehicles",
-            "description": "Search live available vehicles in MyRydeLink's PostgreSQL database by keyword, category (SUV, Sedan, Motorcycle/Bodaboda, Bajaji/Tuk-Tuk, Scooter, Bicycle, Truck, Van, Tractor, Boat, Jet, Helicopter), Tanzanian city/region, or max daily price in TZS. Vehicle category is the primary search/filter signal; it searches all fields but prioritizes category matches and tolerates English/Kiswahili aliases and minor spelling mistakes (e.g. 'motorycle' -> Motorcycle). Automatically renders visual A2UI Vehicle Cards.",
+            "description": "Search live available vehicles in RideFlare's PostgreSQL database by keyword, category (SUV, Sedan, Motorcycle/Bodaboda, Bajaji/Tuk-Tuk, Scooter, Bicycle, Truck, Van, Tractor, Boat, Jet, Helicopter), Tanzanian city/region, or max daily price in TZS. Vehicle category is the primary search/filter signal; it searches all fields but prioritizes category matches and tolerates English/Kiswahili aliases and minor spelling mistakes (e.g. 'motorycle' -> Motorcycle). Automatically renders visual A2UI Vehicle Cards.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -108,7 +108,7 @@ AGENT_TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "search_drivers",
-            "description": "Search live approved and available Professional Drivers in MyRydeLink's database by city, transmission capability (manual/automatic/both), or driving licence category. Returns public profile info ONLY (never NIDA/licence/address) and renders visual A2UI Driver Cards.",
+            "description": "Search live approved and available Professional Drivers in RideFlare's database by city, transmission capability (manual/automatic/both), or driving licence category. Returns public profile info ONLY (never NIDA/licence/address) and renders visual A2UI Driver Cards.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -123,7 +123,7 @@ AGENT_TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "get_pricing_plans",
-            "description": "Fetch live MyRydeLink subscription plans and pricing in TZS from the database and render visual A2UI Pricing Plan Cards.",
+            "description": "Fetch live RideFlare subscription plans and pricing in TZS from the database and render visual A2UI Pricing Plan Cards.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -210,7 +210,7 @@ def _permission_required_response(surf_id: str, scope_label: str) -> tuple[dict[
             "component": "PermissionCard",
             "props": {
                 "title": "Permission Required for Sensitive Account Details",
-                "description": f"MyRydeLink AI needs your permission before reading your private {scope_label}. You can revoke access anytime.",
+                "description": f"RideFlare AI needs your permission before reading your private {scope_label}. You can revoke access anytime.",
                 "scope": scope_label,
                 "allowLabel": "Allow AI Access",
                 "denyLabel": "Keep Private",
@@ -234,7 +234,7 @@ async def execute_agent_tool(
     db: AsyncSession,
     current_user: User | None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    """Execute a MyRydeLink DB tool safely and return (llm_result_dict, a2ui_messages)."""
+    """Execute a RideFlare DB tool safely and return (llm_result_dict, a2ui_messages)."""
     args = arguments if isinstance(arguments, dict) else {}
     surf_id = f"surf_{name}_{uuid.uuid4().hex[:8]}"
 
@@ -346,7 +346,7 @@ async def execute_agent_tool(
                         or (", ".join(matched_categories) if matched_categories else "")
                         or cat_raw
                         or q_raw
-                        or "Live MyRydeLink Fleet",
+                        or "Live RideFlare Fleet",
                     },
                 },
                 *cards,
@@ -396,7 +396,7 @@ async def execute_agent_tool(
                 "props": {
                     "tone": "info",
                     "title": f"No live listings found for '{q_raw or cat_raw or city_raw}' yet",
-                    "description": "MyRydeLink supports all vehicle types across Tanzania. Tap an available category or city below to view live vehicles right now, or list your own!",
+                    "description": "RideFlare supports all vehicle types across Tanzania. Tap an available category or city below to view live vehicles right now, or list your own!",
                     "actionLabel": "Browse Full Marketplace",
                     "actionHref": "/renter" if current_user else "/#fleet",
                 },
@@ -549,7 +549,7 @@ async def execute_agent_tool(
             {
                 "id": "hdr_plans",
                 "component": "SectionHeader",
-                "props": {"title": "MyRydeLink Subscription Plans", "subtitle": "Basic marketplace access is always free"},
+                "props": {"title": "RideFlare Subscription Plans", "subtitle": "Basic marketplace access is always free"},
             },
             *cards,
         ]
@@ -567,7 +567,7 @@ async def execute_agent_tool(
                     "props": {
                         "tone": "warning",
                         "title": "Sign in to view your profile",
-                        "description": "Sign in to your MyRydeLink account so I can access your profile details with your permission.",
+                        "description": "Sign in to your RideFlare account so I can access your profile details with your permission.",
                         "actionLabel": "Sign In",
                         "actionHref": "/auth",
                     },

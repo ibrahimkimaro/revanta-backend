@@ -235,7 +235,7 @@ def _generate_car_specific_agreement(
         else ""
     )
     return (
-        f"MyRydeLink VEHICLE-SPECIFIC RENTAL AGREEMENT ({booking_ref})\n"
+        f"RideFlare VEHICLE-SPECIFIC RENTAL AGREEMENT ({booking_ref})\n"
         f"Governed by the Laws of the United Republic of Tanzania & Electronic Transactions Act\n\n"
         f"1. PARTIES & VEHICLE SPECIFICATION\n"
         f"   - Fleet Owner / Lessor: {owner_name}\n"
@@ -398,7 +398,7 @@ async def create_booking(
             hold_row.status = "CONVERTED"
 
     booking_ref = f"RVT-{secrets.token_hex(3).upper()}"
-    owner_label = (vehicle.owner.business_name or vehicle.owner.full_name) if vehicle.owner else "MyRydeLink Fleet Owner"
+    owner_label = (vehicle.owner.business_name or vehicle.owner.full_name) if vehicle.owner else "RideFlare Fleet Owner"
     auto_agreement = _generate_car_specific_agreement(
         vehicle=vehicle,
         booking_ref=booking_ref,
@@ -905,7 +905,7 @@ async def send_signing_otp(
     car_name = booking.vehicle.title if booking.vehicle else "Vehicle Rental"
     email_sent, email_err = await send_email_async(
         to_email=current_user.email,
-        subject=f"Your MyRydeLink Signing Code: {code} ({booking.booking_ref})",
+        subject=f"Your RideFlare Signing Code: {code} ({booking.booking_ref})",
         headline="Digital Agreement Verification Code",
         badge="OTP Security",
         body_lines=[

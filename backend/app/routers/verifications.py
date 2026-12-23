@@ -1285,16 +1285,16 @@ async def admin_review_verification_document(
         if payload.status in ("VERIFIED", "REJECTED", "EXPIRED", "ADDITIONAL_INFORMATION_REQUIRED", "SUSPENDED"):
             fire_and_forget_email(
                 to_email=target_user.email,
-                subject=f"MyRydeLink {doc_label} Verification · {payload.status.replace('_', ' ')}",
+                subject=f"RideFlare {doc_label} Verification · {payload.status.replace('_', ' ')}",
                 headline=f"{doc_label}: {payload.status.replace('_', ' ')}",
                 badge=f"{doc_label} Verification",
                 body_lines=[
                     f"Hi {target_user.full_name}, your submitted {doc_label} ({masked_num}) has been updated to {payload.status.replace('_', ' ')}.",
                     doc.admin_note
                     or (
-                        "Thank you for completing MyRydeLink identity verification."
+                        "Thank you for completing RideFlare identity verification."
                         if payload.status == "VERIFIED"
-                        else "Please open your MyRydeLink Account Settings to review the details and resubmit."
+                        else "Please open your RideFlare Account Settings to review the details and resubmit."
                     ),
                 ],
                 details=[
@@ -1303,7 +1303,7 @@ async def admin_review_verification_document(
                     ("Status", payload.status.replace("_", " ")),
                     ("Reviewed By", admin.full_name),
                 ],
-                cta_label="Open MyRydeLink Settings",
+                cta_label="Open RideFlare Settings",
                 cta_url=f"{settings.frontend_base_url}/{'owner' if target_user.account_type == 'business' else 'driver' if target_user.account_type == 'driver' else 'renter'}",
             )
 
@@ -1397,7 +1397,7 @@ async def submit_selfie_liveness_check(
             parts: list[dict] = [
                 {
                     "text": (
-                        "You are MyRydeLink Tanzania's KYC anti-spoofing pre-screener. "
+                        "You are RideFlare Tanzania's KYC anti-spoofing pre-screener. "
                         "Inspect Image 1 (user looking straight) and Image 2 (user performing challenge: "
                         f'"{sanitize_text(challenge_prompt, 120)}"). '
                         + (

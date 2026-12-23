@@ -420,7 +420,7 @@ async def issue_account_otp(
 
     accepted, error = await send_sms_async(
         destination,
-        f"MyRydeLink account verification code: {code}. Expires in {window_label}. Never share this code.",
+        f"RideFlare account verification code: {code}. Expires in {window_label}. Never share this code.",
         otp_ref=f"account:{user.id}",
     )
     return await _record_delivery_outcome(

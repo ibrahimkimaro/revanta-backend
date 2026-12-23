@@ -396,7 +396,7 @@ async def lifespan(_app: FastAPI):
 
 
 app = FastAPI(
-    title="MyRydeLink Mobility API",
+    title="RideFlare Mobility API",
     version="1.2.0",
     description="Tanzania Vehicle Rental Marketplace & Fleet SaaS API (OWASP Hardened)",
     lifespan=lifespan,

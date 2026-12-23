@@ -1,4 +1,4 @@
-"""Direct, privacy-safe live PostgreSQL context builder for MyRydeLink AI (zero MCP overhead)."""
+"""Direct, privacy-safe live PostgreSQL context builder for RideFlare AI (zero MCP overhead)."""
 
 from __future__ import annotations
 
@@ -76,7 +76,7 @@ async def build_live_rovanta_context(
     Returns (context_text, quick_links).
     """
     q = (query or "").lower()
-    lines: list[str] = ["## Live MyRydeLink Snapshot"]
+    lines: list[str] = ["## Live RideFlare Snapshot"]
     quick_links: list[dict[str, str]] = []
 
     # Detect city filter if user mentioned a Tanzanian city
@@ -128,7 +128,7 @@ async def build_live_rovanta_context(
                 )
             ).scalars().all()
         total_v = (await db.execute(select(func.count(Vehicle.id)).where(Vehicle.is_available.is_(True)))).scalar_one() or 0
-        lines.append(f"- Available vehicles on MyRydeLink right now: {total_v}")
+        lines.append(f"- Available vehicles on RideFlare right now: {total_v}")
         cat_count_rows = (
             await db.execute(
                 select(Vehicle.category, func.count(Vehicle.id))

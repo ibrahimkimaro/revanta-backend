@@ -38,12 +38,12 @@ router = APIRouter(prefix="/api/governance", tags=["governance"])
 DEFAULT_LEGAL_DOCS = [
     {
         "slug": "terms_of_service",
-        "title": "MyRydeLink Terms of Service & Marketplace Rules",
+        "title": "RideFlare Terms of Service & Marketplace Rules",
         "version": "v1.1",
         "summary": "Platform usage terms for renters, vehicle fleet owners, and professional drivers across Tanzania.",
         "content": (
-            "1. Scope: MyRydeLink operates Tanzania's verified mobility marketplace connecting renters, fleet owners, and licensed drivers.\n"
-            "2. Eligibility & KYC: All users submitting NIDA, Driving Licence, Motor Insurance, or LATRA credentials agree to genuine identity verification by MyRydeLink Compliance Administrators.\n"
+            "1. Scope: RideFlare operates Tanzania's verified mobility marketplace connecting renters, fleet owners, and licensed drivers.\n"
+            "2. Eligibility & KYC: All users submitting NIDA, Driving Licence, Motor Insurance, or LATRA credentials agree to genuine identity verification by RideFlare Compliance Administrators.\n"
             "3. Compliance & Safety: Vehicles must maintain valid commercial insurance, LATRA permits, and roadworthiness certificates. Expired compliance documents automatically pause listings.\n"
             "4. Security Deposits & e-Fines: Security deposits are governed by the digital handover/return inspection and post-return Police e-Fine reconciliation window.\n"
             "5. Account Enforcement: Fraudulent documents, abuse, or security attacks result in immediate suspension and immutable audit recording."
@@ -54,9 +54,9 @@ DEFAULT_LEGAL_DOCS = [
         "slug": "privacy_policy",
         "title": "Privacy Policy & Tanzania PDPA Data Protection Notice",
         "version": "v1.1",
-        "summary": "How MyRydeLink encrypts, protects, and restricts access to personal identity data (NIDA, licences, receipts).",
+        "summary": "How RideFlare encrypts, protects, and restricts access to personal identity data (NIDA, licences, receipts).",
         "content": (
-            "1. Data Minimization: MyRydeLink collects only identity, contact, and compliance details required for safe vehicle rentals and regulatory compliance.\n"
+            "1. Data Minimization: RideFlare collects only identity, contact, and compliance details required for safe vehicle rentals and regulatory compliance.\n"
             "2. Encryption at Rest & Transit: Uploaded NIDA, Driving Licence, Insurance, and LATRA files are stored encrypted (RVENC1 Encrypt-then-MAC) in private non-public storage.\n"
             "3. Strict Access Control (RBAC/ABAC/DAC): Private identity documents are accessible strictly by the document owner and cleared Compliance Administrators; Support Agents view masked metadata only.\n"
             "4. Visitor Telemetry: Traffic analytics use daily salted anonymous hashes without storing raw personal browsing identities.\n"
@@ -68,10 +68,10 @@ DEFAULT_LEGAL_DOCS = [
         "slug": "kyc_consent",
         "title": "Identity & Document Verification Consent (NIDA / Licence / LATRA)",
         "version": "v1.0",
-        "summary": "Explicit user authorization allowing MyRydeLink admins to verify submitted NIDA, Driving Licence, Insurance, and LATRA documents.",
+        "summary": "Explicit user authorization allowing RideFlare admins to verify submitted NIDA, Driving Licence, Insurance, and LATRA documents.",
         "content": (
             "By submitting your NIDA / National ID, Driving Licence, Motor Insurance certificate, or LATRA permit number and image, "
-            "you explicitly consent to MyRydeLink Platform Administrators reviewing, verifying, and retaining timestamped audit logs of your verification status "
+            "you explicitly consent to RideFlare Platform Administrators reviewing, verifying, and retaining timestamped audit logs of your verification status "
             "for marketplace trust, fraud prevention, and statutory compliance."
         ),
         "requires_consent": True,
@@ -105,7 +105,7 @@ async def ensure_default_legal_docs(db: AsyncSession) -> None:
                     content=doc["content"],
                     requires_consent=doc["requires_consent"],
                     is_active=True,
-                    updated_by_name="MyRydeLink System",
+                    updated_by_name="RideFlare System",
                 )
             )
             added = True
@@ -708,7 +708,7 @@ async def admin_generate_report(
     summary_kpis: dict = {}
 
     if report_type == "growth_visitors":
-        title = f"MyRydeLink Visitor Traffic & Account Creation Report ({days}D)"
+        title = f"RideFlare Visitor Traffic & Account Creation Report ({days}D)"
         traffic = await admin_traffic_and_signups(days=days, db=db, _admin=admin)
         summary_kpis = traffic["summary"]
         rows = [
@@ -722,7 +722,7 @@ async def admin_generate_report(
             for pt in traffic["timeseries"]
         ]
     elif report_type == "users_kyc":
-        title = "MyRydeLink Users & KYC Compliance Verification Report"
+        title = "RideFlare Users & KYC Compliance Verification Report"
         users = (await db.execute(select(User).order_by(desc(User.created_at)))).scalars().all()
         docs = (await db.execute(select(VerificationDocument))).scalars().all()
         docs_by_user: dict[str, list[VerificationDocument]] = defaultdict(list)
@@ -751,7 +751,7 @@ async def admin_generate_report(
             for u in users
         ]
     elif report_type == "financial_bookings":
-        title = f"MyRydeLink Financial GMV & Bookings Audit Report ({days}D)"
+        title = f"RideFlare Financial GMV & Bookings Audit Report ({days}D)"
         cfg = await get_platform_settings(db)
         comm_pct = float(cfg.get("fleet_pro_commission_pct", 6.0)) / 100.0
         bookings = (
@@ -788,7 +788,7 @@ async def admin_generate_report(
             for b in bookings
         ]
     else:
-        title = "MyRydeLink OWASP Security & Threat Mitigation Audit Report"
+        title = "RideFlare OWASP Security & Threat Mitigation Audit Report"
         sec = await admin_security_overview(db=db, _admin=admin)
         summary_kpis = {"posture_score": sec["posture_score"], **sec["summary"]}
         rows = [

@@ -111,10 +111,10 @@ def build_signed_agreement_pdf(booking: Booking) -> bytes:
         topMargin=0.55 * inch,
         bottomMargin=0.55 * inch,
         title=f"Rental Agreement {booking.booking_ref}",
-        author="MyRydeLink",
+        author="RideFlare",
     )
     story = [
-        _paragraph("MyRydeLink RENTAL AGREEMENT", title_style),
+        _paragraph("RideFlare RENTAL AGREEMENT", title_style),
         Spacer(1, 0.18 * inch),
         _paragraph("Booking details", heading_style),
     ]
@@ -177,7 +177,7 @@ def build_signed_agreement_pdf(booking: Booking) -> bytes:
             Spacer(1, 0.15 * inch),
             _paragraph(f"Agreement SHA-256: {booking.agreement_hash}", body_style),
             _paragraph(
-                "This PDF records the agreement terms and digital-signature timestamps stored by MyRydeLink. "
+                "This PDF records the agreement terms and digital-signature timestamps stored by RideFlare. "
                 "The SHA-256 value identifies the executed agreement version.",
                 body_style,
             ),
@@ -230,7 +230,7 @@ def build_payment_receipt_pdf(booking: Booking, receipt) -> bytes:
         topMargin=0.7 * inch,
         bottomMargin=0.7 * inch,
         title=f"Payment Receipt {receipt.receipt_number}",
-        author="MyRydeLink",
+        author="RideFlare",
     )
     rows = [
         [_paragraph(label, label_style), _paragraph(str(value), body_style)]
@@ -251,7 +251,7 @@ def build_payment_receipt_pdf(booking: Booking, receipt) -> bytes:
         )
     )
     story = [
-        _paragraph("MyRydeLink PAYMENT RECEIPT", title_style),
+        _paragraph("RideFlare PAYMENT RECEIPT", title_style),
         Spacer(1, 0.2 * inch),
         details_table,
         Spacer(1, 0.15 * inch),

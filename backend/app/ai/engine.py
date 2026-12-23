@@ -1,8 +1,8 @@
 """
-MyRydeLink Direct Multi-Provider AI Engine (Local Ollama, Google Gemini, Hugging Face).
+RideFlare Direct Multi-Provider AI Engine (Local Ollama, Google Gemini, Hugging Face).
 
 Zero MCP subprocess interception — builds a single enriched system prompt with hot-reloaded
-MyRydeLink knowledge + live privacy-scoped DB context and calls the active LLM directly via async HTTP.
+RideFlare knowledge + live privacy-scoped DB context and calls the active LLM directly via async HTTP.
 """
 
 from __future__ import annotations
@@ -490,11 +490,11 @@ async def generate_rovanta_reply(
                 "usage": usage,
             }
         except Exception as exc:
-            log.warning("MyRydeLink AI provider '%s' failed: %s", prov, exc)
+            log.warning("RideFlare AI provider '%s' failed: %s", prov, exc)
             errors.append(f"{prov}: {str(exc)[:180]}")
 
     fallback_reply = (
-        "I'm MyRydeLink AI. I'm currently reconnecting to the language model, but you can explore "
+        "I'm RideFlare AI. I'm currently reconnecting to the language model, but you can explore "
         "verified vehicles across Tanzania, hire a Pro Driver, or verify your NIDA in Settings."
     )
     return {

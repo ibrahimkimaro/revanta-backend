@@ -1,14 +1,14 @@
-# MyRydeLink Multi-Tenant White-Label Website Builder & B2B Knowledge Base
+# RideFlare Multi-Tenant White-Label Website Builder & B2B Knowledge Base
 
 ## 1. Platform Identity
-- Brand: **MyRydeLink** (*Every Ride. One Connection.*)
+- Brand: **RideFlare** (*Every Ride. One Connection.*)
 - Operating Region: All 27 regions of Tanzania (Dar es Salaam, Arusha, Zanzibar, Dodoma, Mwanza, Kilimanjaro, Mbeya, Tanga, Morogoro, etc.) plus COMESA East Africa cross-border where permitted by the vehicle owner.
 - Payment Rails: Direct Mobile Money (**M-Pesa, Airtel Money, Mixx by Yas, HaloPesa**), Cash Direct, and Corporate LPO billing with verifiable QR receipts and SHA-256 OTP-signed rental agreements.
 
 ## 2. Multi-Tenant Business Ecosystem (Phase 1–4)
 - Every registered fleet company, safari operator, hotel transport desk, or moving/cargo business gets an independent **Business Tenant** under `Owner Portal → Business & Team`.
 - **Two Operating Modes**:
-  1. **MyRydeLink Public Marketplace** (`marketplace_enabled = true`): Discoverable by renters on Web & Mobile.
+  1. **RideFlare Public Marketplace** (`marketplace_enabled = true`): Discoverable by renters on Web & Mobile.
   2. **Independent White-Label Business Platform** (`/b/<business-slug>`): Standalone branded storefront with zero competitor listings, synced to the same centralized 3-layer availability engine (confirmed bookings + owner blocked dates + 15-minute checkout holds).
 - **Branded Customer Auth (`/b/<slug>/auth`)**:
   - Clean registration with **Full Name, Email, Phone Number, Password** + Email OTP verification.

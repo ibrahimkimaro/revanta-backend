@@ -309,7 +309,7 @@ async def register(
     )
     db.add(user)
     await db.flush()
-    db.add(Profile(user_id=user.id, bio=f"MyRydeLink {payload.account_type} member"))
+    db.add(Profile(user_id=user.id, bio=f"RideFlare {payload.account_type} member"))
     delivery = await issue_account_otp(user, db=db)
     await db.commit()
     await db.refresh(user)
@@ -775,11 +775,11 @@ async def update_profile(
                 send_security_notification_email(
                     to_email=target,
                     full_name=current_user.full_name,
-                    subject="Security Notice · Your MyRydeLink Email Address Was Updated",
+                    subject="Security Notice · Your RideFlare Email Address Was Updated",
                     headline="Account Email Address Updated",
                     body_lines=[
-                        f"Hi {current_user.full_name}, the email address on your MyRydeLink account was changed.",
-                        "If you did not authorize this change, please contact MyRydeLink support immediately.",
+                        f"Hi {current_user.full_name}, the email address on your RideFlare account was changed.",
+                        "If you did not authorize this change, please contact RideFlare support immediately.",
                     ],
                     details=[
                         ("Previous Email", old_email),
@@ -1159,11 +1159,11 @@ async def activate_account_role(
             )
             fire_and_forget_email(
                 to_email=current_user.email,
-                subject="MyRydeLink · Vehicle Owner Account Activated (24-Hour Verification Window)",
+                subject="RideFlare · Vehicle Owner Account Activated (24-Hour Verification Window)",
                 headline="Your Vehicle Owner Account is Ready for Onboarding",
                 badge="24h Verification Window",
                 body_lines=[
-                    f"Hi {current_user.full_name}, you just activated a Vehicle Owner workspace on MyRydeLink.",
+                    f"Hi {current_user.full_name}, you just activated a Vehicle Owner workspace on RideFlare.",
                     "For platform security, your Owner account starts as UNVERIFIED by default. You have 1 day (24 hours) to add your vehicle details, compliance documents, and submit for verification.",
                 ],
                 details=[
@@ -1240,7 +1240,7 @@ async def activate_account_role(
                     user_id=current_user.id,
                     kind="role_activated",
                     title="Renter Workspace Activated",
-                    body="You are clear to search and book verified vehicles (cars, trucks, motorcycles, boats, aircraft & more) on MyRydeLink.",
+                    body="You are clear to search and book verified vehicles (cars, trucks, motorcycles, boats, aircraft & more) on RideFlare.",
                     link="/renter",
                     is_read=False,
                 )
@@ -1318,7 +1318,7 @@ async def passkey_register_options(
     return {
         "challenge": challenge,
         "rp_id": rp_id,
-        "rp_name": "MyRydeLink",
+        "rp_name": "RideFlare",
         "user": {
             "id": str(current_user.id),
             "name": current_user.email,
@@ -1453,7 +1453,7 @@ async def passkey_login_verify(
     if not user:
         raise HTTPException(status_code=404, detail="No account matches this Passkey.")
     if user.verification_status == "SUSPENDED":
-        raise HTTPException(status_code=403, detail="This account is suspended. Contact MyRydeLink support.")
+        raise HTTPException(status_code=403, detail="This account is suspended. Contact RideFlare support.")
 
     is_mob = _is_mobile_client(request)
     ttl = session_ttl_for_client(is_mob)

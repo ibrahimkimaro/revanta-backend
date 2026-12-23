@@ -1,5 +1,5 @@
 """
-MyRydeLink Shared Locations, Routing (GraphHopper/OSM) & Authorized Live Tracking API (`/api/v1/...`).
+RideFlare Shared Locations, Routing (GraphHopper/OSM) & Authorized Live Tracking API (`/api/v1/...`).
 
 Exposes:
 - GET  /api/v1/locations/search

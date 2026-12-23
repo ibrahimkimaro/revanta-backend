@@ -514,7 +514,7 @@ async def add_business_staff(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    """Add an existing MyRydeLink user as a staff member with an explicit business role."""
+    """Add an existing RideFlare user as a staff member with an explicit business role."""
     biz, _actor_member = await require_business_access(db, current_user, business_id, "staff:manage")
     ident = payload.identifier.strip().lower()
     target = (
@@ -525,7 +525,7 @@ async def add_business_staff(
         )
     ).scalar_one_or_none()
     if not target:
-        raise HTTPException(status_code=404, detail="No MyRydeLink user found with that email or username.")
+        raise HTTPException(status_code=404, detail="No RideFlare user found with that email or username.")
 
     existing = (
         await db.execute(
@@ -950,7 +950,7 @@ async def attach_business_driver(
         )
     ).scalar_one_or_none()
     if not target:
-        raise HTTPException(status_code=404, detail="No MyRydeLink user found with that email or username.")
+        raise HTTPException(status_code=404, detail="No RideFlare user found with that email or username.")
 
     driver = (
         await db.execute(select(DriverProfile).where(DriverProfile.user_id == target.id))
@@ -1011,7 +1011,7 @@ def _default_admin_ai_config() -> dict:
         "price_tzs": AI_WEBSITE_PRICE_TZS,
         "duration_days": 7,
         "custom_knowledge": (
-            "Always design conversion-focused Tanzanian mobility websites for MyRydeLink partners. "
+            "Always design conversion-focused Tanzanian mobility websites for RideFlare partners. "
             "Highlight verified NIDA/licence trust, SHA-256 OTP digital agreements, direct M-Pesa/Airtel/Yas/HaloPesa payments, "
             "and clear Login/Register & Fleet CTAs."
         ),
@@ -1383,7 +1383,7 @@ async def generate_ai_website(
     kb_context = _load_website_builder_knowledge(str(admin_cfg.get("custom_knowledge") or ""))
 
     system_msg = (
-        "You are an expert brand & web designer for MyRydeLink Tanzanian car rental, safari, and moving businesses.\n"
+        "You are an expert brand & web designer for RideFlare Tanzanian car rental, safari, and moving businesses.\n"
         f"PLATFORM KNOWLEDGE:\n{kb_context}\n\n"
         "Return ONLY valid JSON (no markdown fences) with these exact keys for a FULL multi-section website: "
         "template ('executive'|'safari'|'fleet'), primaryColor (hex), accentColor (hex), "

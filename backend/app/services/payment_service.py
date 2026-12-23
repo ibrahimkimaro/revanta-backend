@@ -38,7 +38,7 @@ PAYMENT_STATUSES = (
     "DISPUTED",
     "CANCELLED",
 )
-RECEIPT_STATEMENT = "Payment received and confirmed by the vehicle owner through MyRydeLink."
+RECEIPT_STATEMENT = "Payment received and confirmed by the vehicle owner through RideFlare."
 
 # In-memory fallback rate limiter buckets if Redis is temporarily unavailable
 _MEM_RATE_BUCKETS: dict[str, list[float]] = defaultdict(list)
@@ -291,8 +291,8 @@ class DirectMobileMoneyAdapter(PaymentProviderAdapter):
             "remaining_tzs": max(0, payment.amount_due_tzs - payment.amount_paid_tzs),
             "currency": payment.currency,
             "disclaimer": (
-                "MyRydeLink does not collect or hold funds. Transfer directly to the vehicle owner's "
-                "registered mobile money number outside MyRydeLink, then enter your sending phone number below."
+                "RideFlare does not collect or hold funds. Transfer directly to the vehicle owner's "
+                "registered mobile money number outside RideFlare, then enter your sending phone number below."
             ),
             "steps": [
                 f"Open your {provider} app or USSD menu on your phone.",
@@ -300,7 +300,7 @@ class DirectMobileMoneyAdapter(PaymentProviderAdapter):
                 f"{payment.owner_mobile_number_snapshot or 'the owner number'} "
                 f"({payment.owner_account_name_snapshot or 'Vehicle Owner'}).",
                 "Enter the mobile money phone number you paid from below (optional screenshot if desired).",
-                "The vehicle owner will verify the transfer on their mobile money statement and confirm receipt in MyRydeLink.",
+                "The vehicle owner will verify the transfer on their mobile money statement and confirm receipt in RideFlare.",
             ],
         }
 
@@ -321,13 +321,13 @@ class DirectCashAdapter(PaymentProviderAdapter):
             "currency": payment.currency,
             "disclaimer": (
                 "Cash is paid directly to the vehicle owner. Only the vehicle owner can confirm "
-                "physical cash receipt in MyRydeLink to issue your digital receipt."
+                "physical cash receipt in RideFlare to issue your digital receipt."
             ),
             "steps": [
                 f"Prepare exact cash amount: TZS {max(0, payment.amount_due_tzs - payment.amount_paid_tzs):,}.",
                 "Hand cash directly to the verified vehicle owner during pickup/settlement.",
-                "Wait for the owner to confirm physical cash receipt inside MyRydeLink.",
-                "Your verifiable MyRydeLink digital receipt will appear immediately after confirmation.",
+                "Wait for the owner to confirm physical cash receipt inside RideFlare.",
+                "Your verifiable RideFlare digital receipt will appear immediately after confirmation.",
             ],
         }
 

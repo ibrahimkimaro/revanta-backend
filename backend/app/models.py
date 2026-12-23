@@ -478,7 +478,7 @@ class DigitalReceipt(Base):
     confirmed_by_name: Mapped[str] = mapped_column(String(160), nullable=False)
     statement: Mapped[str] = mapped_column(
         String(240),
-        default="Payment received and confirmed by the vehicle owner through MyRydeLink.",
+        default="Payment received and confirmed by the vehicle owner through RideFlare.",
         nullable=False,
     )
     receipt_pdf_key: Mapped[str | None] = mapped_column(String(500))
@@ -994,7 +994,7 @@ class FinancialLedgerEntry(Base):
     entry_type: Mapped[str] = mapped_column(String(40), nullable=False)
     # vehicle_rental | driver_service | subscription | settlement
     service_type: Mapped[str] = mapped_column(String(40), nullable=False)
-    # DEBIT_USER (provider owes MyRydeLink) | CREDIT_USER (provider paid MyRydeLink / reversal) | PLATFORM_REVENUE
+    # DEBIT_USER (provider owes RideFlare) | CREDIT_USER (provider paid RideFlare / reversal) | PLATFORM_REVENUE
     direction: Mapped[str] = mapped_column(String(30), nullable=False)
 
     user_id: Mapped[uuid.UUID] = mapped_column(
@@ -1114,7 +1114,7 @@ class SubscriptionInvoice(Base):
 
 
 class CommissionSettlement(Base):
-    """Owner / Pro Driver payment submitted to clear their MyRydeLink commission debt balance."""
+    """Owner / Pro Driver payment submitted to clear their RideFlare commission debt balance."""
 
     __tablename__ = "commission_settlements"
 

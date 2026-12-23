@@ -191,7 +191,7 @@ async def list_vehicles(
         # Independent White-Label Storefront mode: strictly scoped to that single tenant
         stmt = stmt.where(Vehicle.business_id == business_id, Vehicle.is_available.is_(True))
     else:
-        # Public MyRydeLink Marketplace mode: exclude businesses that opted out (marketplace_enabled = False)
+        # Public RideFlare Marketplace mode: exclude businesses that opted out (marketplace_enabled = False)
         opted_out_subq = select(Business.id).where(Business.marketplace_enabled.is_(False))
         stmt = stmt.where(
             Vehicle.is_available.is_(True),
@@ -346,7 +346,7 @@ async def _validated_category(
         return current_category
     raise HTTPException(
         status_code=400,
-        detail="Select an approved Vehicle Category from the current MyRydeLink category list.",
+        detail="Select an approved Vehicle Category from the current RideFlare category list.",
     )
 
 

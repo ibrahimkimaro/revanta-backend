@@ -46,7 +46,7 @@ class StorageError(RuntimeError):
 
 
 class StorageService:
-    """Central object-storage adapter for public and private MyRydeLink files."""
+    """Central object-storage adapter for public and private RideFlare files."""
 
     def __init__(self) -> None:
         self._r2_client = None

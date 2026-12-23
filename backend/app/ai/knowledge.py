@@ -108,4 +108,4 @@ def relevant_knowledge(query: str, k: int = 4, max_chars: int = 2400) -> str:
 
     always = (DIR / ALWAYS).read_text(encoding="utf-8") if (DIR / ALWAYS).exists() else ""
     body = "\n\n".join(f"[{heading}]\n{text}" for _, _, heading, text in picked)
-    return f"{always}\n\n## MyRydeLink Knowledge\n{body}"[: max_chars + len(always)]
+    return f"{always}\n\n## RideFlare Knowledge\n{body}"[: max_chars + len(always)]

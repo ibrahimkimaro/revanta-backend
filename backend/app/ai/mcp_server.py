@@ -1,7 +1,7 @@
 """
-MyRydeLink MCP (Model Context Protocol) JSON-RPC Server.
+RideFlare MCP (Model Context Protocol) JSON-RPC Server.
 
-Exposes MyRydeLink's read-only database & A2UI catalog tools over stdio for external MCP clients
+Exposes RideFlare's read-only database & A2UI catalog tools over stdio for external MCP clients
 while the web backend executes the exact same tool registry in-process for low latency.
 Run with: python -m app.ai.mcp_server
 """

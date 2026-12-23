@@ -639,7 +639,7 @@ async def submit_mobile_money_payment(
             badge="Action Required",
             body_lines=[
                 f"{current_user.full_name} reported sending TZS {payload.amount_tzs:,} via {payload.mobile_money_provider} from {clean_payer_phone} for {car_name}.",
-                "Please check your actual mobile money statement before confirming receipt in MyRydeLink.",
+                "Please check your actual mobile money statement before confirming receipt in RideFlare.",
             ],
             details=[
                 ("Booking Ref", booking.booking_ref),
@@ -916,7 +916,7 @@ async def confirm_payment_received(
                     details=receipt_details,
                     cta_label="Verify Official Receipt",
                     cta_url=verify_url,
-                    footer_note=f"Open booking in MyRydeLink: {settings.frontend_base_url}{portal_path}",
+                    footer_note=f"Open booking in RideFlare: {settings.frontend_base_url}{portal_path}",
                 )
     elif next_status == "PARTIALLY_PAID" and booking.renter and booking.renter.email:
         remaining = max(0, payment.amount_due_tzs - payment.amount_paid_tzs)
@@ -1261,7 +1261,7 @@ async def verify_public_receipt(
     db: AsyncSession = Depends(get_db),
 ):
     """
-    Public non-sensitive verification endpoint for QR codes on MyRydeLink receipts.
+    Public non-sensitive verification endpoint for QR codes on RideFlare receipts.
     Exposes only safe receipt verification metadata — never exposes phone numbers,
     emails, bank accounts, or full identity documents.
     """
