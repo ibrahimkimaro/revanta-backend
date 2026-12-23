@@ -17,8 +17,13 @@ from app.services.vehicle_categories import (
     get_vehicle_categories,
     match_vehicle_categories,
 )
-from app.models import Booking, User, Vehicle, VehicleAddon
+from app.models import Booking, BookingHold, Business, User, Vehicle, VehicleAddon, VehicleBlockedDate
 from app.schemas import VehicleCreate, VehicleOut, VehicleUpdate
+from app.services.tenant_service import (
+    ensure_owner_default_business,
+    get_authorized_business_ids,
+    require_business_access,
+)
 
 router = APIRouter(prefix="/api/vehicles", tags=["vehicles"])
 
@@ -157,6 +162,10 @@ async def list_vehicles(
     rental_mode: str | None = Query(default=None),
     operating_zone: str | None = Query(default=None),
     cross_border: bool | None = Query(default=None),
+    destination_region: str | None = Query(default=None),
+    pricing_mode: str | None = Query(default=None),
+    use_case: str | None = Query(default=None),
+    business_id: UUID | None = Query(default=None),
     max_price_tzs: int | None = Query(default=None),
     mine: bool = Query(default=False),
     db: AsyncSession = Depends(get_db),
@@ -167,9 +176,27 @@ async def list_vehicles(
     if mine:
         if not current_user:
             raise HTTPException(status_code=401, detail="Login required to view your fleet")
-        stmt = stmt.where(Vehicle.owner_id == current_user.id)
+        if business_id:
+            await require_business_access(db, current_user, business_id, "vehicles:read")
+            stmt = stmt.where(Vehicle.business_id == business_id)
+        else:
+            auth_biz_ids = await get_authorized_business_ids(db, current_user, "vehicles:read")
+            if auth_biz_ids:
+                stmt = stmt.where(
+                    or_(Vehicle.owner_id == current_user.id, Vehicle.business_id.in_(auth_biz_ids))
+                )
+            else:
+                stmt = stmt.where(Vehicle.owner_id == current_user.id)
+    elif business_id:
+        # Independent White-Label Storefront mode: strictly scoped to that single tenant
+        stmt = stmt.where(Vehicle.business_id == business_id, Vehicle.is_available.is_(True))
     else:
-        stmt = stmt.where(Vehicle.is_available.is_(True))
+        # Public MyRydeLink Marketplace mode: exclude businesses that opted out (marketplace_enabled = False)
+        opted_out_subq = select(Business.id).where(Business.marketplace_enabled.is_(False))
+        stmt = stmt.where(
+            Vehicle.is_available.is_(True),
+            or_(Vehicle.business_id.is_(None), Vehicle.business_id.notin_(opted_out_subq)),
+        )
 
     if city and city != "All":
         stmt = stmt.where(Vehicle.city.ilike(f"%{city}%"))
@@ -209,11 +236,39 @@ async def list_vehicles(
         stmt = stmt.order_by(Vehicle.rating_avg.desc(), Vehicle.created_at.desc())
 
     rows = (await db.execute(stmt)).scalars().all()
+    dest_norm = destination_region.strip().lower() if destination_region and destination_region.strip() != "All" else None
+    mode_norm = pricing_mode.strip().lower() if pricing_mode and pricing_mode.strip().lower() not in ("all", "any") else None
+    case_norm = use_case.strip().lower() if use_case and use_case.strip().lower() not in ("all", "any") else None
+
     visible_rows: list[Vehicle] = []
     for v in rows:
         _apply_compliance_lock(v)
-        if mine or v.is_available:
-            visible_rows.append(v)
+        if not (mine or v.is_available):
+            continue
+        if dest_norm:
+            scope = (v.travel_scope or "ALL_TANZANIA").upper()
+            allowed = [str(r).strip().lower() for r in (v.allowed_regions or [])]
+            excluded = [str(r).strip().lower() for r in (v.excluded_regions or [])]
+            base_city = (v.city or "").strip().lower()
+            if scope == "CITY_ONLY" and dest_norm != base_city:
+                continue
+            if scope == "INCLUDE_REGIONS" and allowed and dest_norm not in allowed:
+                continue
+            if scope == "EXCLUDE_REGIONS" and dest_norm in excluded:
+                continue
+        if mode_norm:
+            modes = [str(m).strip().lower() for m in (v.pricing_modes or ["daily"])]
+            if mode_norm == "hourly" and not ("hourly" in modes or (v.hourly_rate_tzs or 0) > 0):
+                continue
+            if mode_norm == "per_km" and not ("per_km" in modes or (v.per_km_rate_tzs or 0) > 0):
+                continue
+            if mode_norm == "daily" and "daily" not in modes and (v.daily_rate_tzs or 0) <= 0:
+                continue
+        if case_norm:
+            cases = [str(c).strip().lower() for c in (v.use_cases or [])]
+            if not any(case_norm in c for c in cases):
+                continue
+        visible_rows.append(v)
     return await _hydrate_vehicles_with_occupancy(db, visible_rows, current_user)
 
 
@@ -291,7 +346,7 @@ async def _validated_category(
         return current_category
     raise HTTPException(
         status_code=400,
-        detail="Select an approved Vehicle Category from the current ROVANTA category list.",
+        detail="Select an approved Vehicle Category from the current MyRydeLink category list.",
     )
 
 
@@ -358,9 +413,17 @@ async def create_vehicle(
             )
 
     canonical_category = await _validated_category(db, payload.category)
+    if payload.business_id:
+        tenant_biz, _member = await require_business_access(
+            db, current_user, payload.business_id, "vehicles:write"
+        )
+    else:
+        tenant_biz = await ensure_owner_default_business(db, current_user)
+
     vehicle = Vehicle(
         slug=_slugify(payload.title, payload.city),
-        owner_id=current_user.id,
+        owner_id=tenant_biz.owner_user_id,
+        business_id=tenant_biz.id,
         title=" ".join(payload.title.split()),
         make=payload.make.strip(),
         model=payload.model.strip(),
@@ -373,8 +436,17 @@ async def create_vehicle(
         city=payload.city,
         operating_zone=payload.operating_zone,
         cross_border_allowed=payload.cross_border_allowed,
+        travel_scope=payload.travel_scope,
+        allowed_regions=payload.allowed_regions,
+        excluded_regions=payload.excluded_regions,
         rental_mode=payload.rental_mode,
+        pricing_modes=payload.pricing_modes or ["daily"],
         daily_rate_tzs=payload.daily_rate_tzs,
+        hourly_rate_tzs=payload.hourly_rate_tzs,
+        min_hours=payload.min_hours,
+        per_km_rate_tzs=payload.per_km_rate_tzs,
+        base_trip_fee_tzs=payload.base_trip_fee_tzs,
+        use_cases=payload.use_cases,
         weekly_rate_tzs=payload.weekly_rate_tzs or int(payload.daily_rate_tzs * 6.3),
         monthly_rate_tzs=payload.monthly_rate_tzs or int(payload.daily_rate_tzs * 22),
         deposit_tzs=payload.deposit_tzs,
@@ -451,8 +523,12 @@ async def toggle_availability(
     current_user: User = Depends(get_current_user),
 ):
     vehicle = (await db.execute(select(Vehicle).where(Vehicle.id == vehicle_id))).scalar_one_or_none()
-    if not vehicle or vehicle.owner_id != current_user.id:
-        raise HTTPException(status_code=404, detail="Vehicle not found or unauthorized")
+    if not vehicle:
+        raise HTTPException(status_code=404, detail="Vehicle not found")
+    if vehicle.owner_id != current_user.id and not current_user.is_admin:
+        if not vehicle.business_id:
+            raise HTTPException(status_code=403, detail="Cross-tenant vehicle access denied")
+        await require_business_access(db, current_user, vehicle.business_id, "vehicles:write")
 
     vehicle.is_available = is_available
     if is_available:
@@ -475,8 +551,12 @@ async def update_vehicle(
         .where(Vehicle.id == vehicle_id)
     )
     vehicle = (await db.execute(stmt)).scalar_one_or_none()
-    if not vehicle or vehicle.owner_id != current_user.id:
-        raise HTTPException(status_code=404, detail="Vehicle not found or unauthorized")
+    if not vehicle:
+        raise HTTPException(status_code=404, detail="Vehicle not found")
+    if vehicle.owner_id != current_user.id and not current_user.is_admin:
+        if not vehicle.business_id:
+            raise HTTPException(status_code=403, detail="Cross-tenant vehicle access denied")
+        await require_business_access(db, current_user, vehicle.business_id, "vehicles:write")
 
     data = payload.model_dump(exclude_unset=True)
     if "title" in data:
@@ -522,8 +602,141 @@ async def delete_vehicle(
     current_user: User = Depends(get_current_user),
 ):
     vehicle = (await db.execute(select(Vehicle).where(Vehicle.id == vehicle_id))).scalar_one_or_none()
-    if not vehicle or vehicle.owner_id != current_user.id:
-        raise HTTPException(status_code=404, detail="Vehicle not found or unauthorized")
+    if not vehicle:
+        raise HTTPException(status_code=404, detail="Vehicle not found")
+    if vehicle.owner_id != current_user.id and not current_user.is_admin:
+        if not vehicle.business_id:
+            raise HTTPException(status_code=403, detail="Cross-tenant vehicle access denied")
+        await require_business_access(db, current_user, vehicle.business_id, "vehicles:write")
     await db.delete(vehicle)
     await db.commit()
     return {"status": "deleted", "id": str(vehicle_id)}
+
+
+@router.get("/{vehicle_id}/availability")
+async def get_vehicle_availability(
+    vehicle_id: UUID,
+    db: AsyncSession = Depends(get_db),
+):
+    """Unified availability calendar across confirmed bookings, owner blocked dates & active holds."""
+    today = date.today()
+    now = datetime.now(timezone.utc)
+    booked = (
+        await db.execute(
+            select(Booking).where(
+                Booking.vehicle_id == vehicle_id,
+                Booking.status.in_(OCCUPIED_BOOKING_STATUSES),
+                Booking.end_date >= today,
+            )
+        )
+    ).scalars().all()
+    blocked = (
+        await db.execute(
+            select(VehicleBlockedDate)
+            .where(VehicleBlockedDate.vehicle_id == vehicle_id, VehicleBlockedDate.end_date >= today)
+            .order_by(VehicleBlockedDate.start_date.asc())
+        )
+    ).scalars().all()
+    holds = (
+        await db.execute(
+            select(BookingHold).where(
+                BookingHold.vehicle_id == vehicle_id,
+                BookingHold.status == "ACTIVE",
+                BookingHold.expires_at > now,
+            )
+        )
+    ).scalars().all()
+    return {
+        "vehicle_id": str(vehicle_id),
+        "booked_ranges": [
+            {"start_date": b.start_date.isoformat(), "end_date": b.end_date.isoformat(), "status": b.status}
+            for b in booked
+        ],
+        "blocked_dates": [
+            {
+                "id": str(bl.id),
+                "start_date": bl.start_date.isoformat(),
+                "end_date": bl.end_date.isoformat(),
+                "reason": bl.reason,
+            }
+            for bl in blocked
+        ],
+        "active_holds": [
+            {
+                "start_date": h.start_date.isoformat(),
+                "end_date": h.end_date.isoformat(),
+                "expires_at": h.expires_at.isoformat(),
+            }
+            for h in holds
+        ],
+    }
+
+
+@router.post("/{vehicle_id}/blocked-dates", status_code=status.HTTP_201_CREATED)
+async def add_blocked_date(
+    vehicle_id: UUID,
+    start_date: date = Query(...),
+    end_date: date = Query(...),
+    reason: str = Query(default="Maintenance / Private Use", max_length=200),
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Block a vehicle date range for maintenance or private use (tenant-isolated)."""
+    if end_date < start_date:
+        raise HTTPException(status_code=400, detail="end_date must be on or after start_date")
+    vehicle = (await db.execute(select(Vehicle).where(Vehicle.id == vehicle_id))).scalar_one_or_none()
+    if not vehicle:
+        raise HTTPException(status_code=404, detail="Vehicle not found")
+    if vehicle.owner_id != current_user.id and not current_user.is_admin:
+        if not vehicle.business_id:
+            raise HTTPException(status_code=403, detail="Cross-tenant vehicle access denied")
+        await require_business_access(db, current_user, vehicle.business_id, "vehicles:write")
+
+    block = VehicleBlockedDate(
+        vehicle_id=vehicle.id,
+        business_id=vehicle.business_id,
+        start_date=start_date,
+        end_date=end_date,
+        reason=reason.strip() or "Unavailable",
+        created_by_id=current_user.id,
+    )
+    db.add(block)
+    await db.commit()
+    await db.refresh(block)
+    return {
+        "id": str(block.id),
+        "vehicle_id": str(block.vehicle_id),
+        "start_date": block.start_date.isoformat(),
+        "end_date": block.end_date.isoformat(),
+        "reason": block.reason,
+    }
+
+
+@router.delete("/{vehicle_id}/blocked-dates/{block_id}")
+async def remove_blocked_date(
+    vehicle_id: UUID,
+    block_id: UUID,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    vehicle = (await db.execute(select(Vehicle).where(Vehicle.id == vehicle_id))).scalar_one_or_none()
+    if not vehicle:
+        raise HTTPException(status_code=404, detail="Vehicle not found")
+    if vehicle.owner_id != current_user.id and not current_user.is_admin:
+        if not vehicle.business_id:
+            raise HTTPException(status_code=403, detail="Cross-tenant vehicle access denied")
+        await require_business_access(db, current_user, vehicle.business_id, "vehicles:write")
+
+    block = (
+        await db.execute(
+            select(VehicleBlockedDate).where(
+                VehicleBlockedDate.id == block_id,
+                VehicleBlockedDate.vehicle_id == vehicle.id,
+            )
+        )
+    ).scalar_one_or_none()
+    if not block:
+        raise HTTPException(status_code=404, detail="Blocked date not found")
+    await db.delete(block)
+    await db.commit()
+    return {"status": "deleted", "id": str(block_id)}

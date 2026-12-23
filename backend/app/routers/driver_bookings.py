@@ -698,7 +698,7 @@ async def verify_driver_receipt_public(
 
     return {
         "valid": True,
-        "service": "ROVANTA Professional Driver Hiring",
+        "service": "MyRydeLink Professional Driver Hiring",
         "receipt_number": b.receipt_number,
         "booking_ref": b.booking_ref,
         "booking_type": b.booking_type,
@@ -710,7 +710,7 @@ async def verify_driver_receipt_public(
         "payment_method": b.payment_method,
         "confirmed_at": b.payment_confirmed_at.isoformat() if b.payment_confirmed_at else None,
         "confirmed_by_name": b.payment_confirmed_by_name,
-        "statement": "Professional driver service payment confirmed through ROVANTA.",
+        "statement": "Professional driver service payment confirmed through MyRydeLink.",
     }
 
 
@@ -990,7 +990,7 @@ async def update_driver_booking_status(
         ),
         "DISPUTED": (
             f"Dispute Opened · {b.booking_ref}",
-            f"A dispute was opened on {b.booking_ref}: {b.dispute_reason}. ROVANTA Admins have been notified.",
+            f"A dispute was opened on {b.booking_ref}: {b.dispute_reason}. MyRydeLink Admins have been notified.",
         ),
     }
 

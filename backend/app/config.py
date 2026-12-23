@@ -16,7 +16,7 @@ class Settings(BaseSettings):
     # Transactional email via Resend HTTPS API (outbound SMTP ports are blocked on Render)
     resend_api_key: str = ""
     resend_from_email: str = ""
-    resend_from_name: str = "Rovanta"
+    resend_from_name: str = "MyRydeLink"
     resend_api_base_url: str = "https://api.resend.com"
     resend_timeout_seconds: float = 8.0
     resend_max_attempts: int = 3
@@ -33,7 +33,7 @@ class Settings(BaseSettings):
     smtp_allow_proxy_tls_fallback: bool = True
     smtp_username: str = ""
     smtp_password: str = ""
-    smtp_from_name: str = "Rovanta"
+    smtp_from_name: str = "MyRydeLink"
     smtp_from_email: str = ""
     app_public_url: str = "http://localhost:3000"
 
@@ -56,7 +56,7 @@ class Settings(BaseSettings):
     r2_private_prefix: str = ""
     r2_public_base_url: str = ""
 
-    # ROVANTA Multi-Provider AI Engine (auto | ollama | huggingface | gemini)
+    # MyRydeLink Multi-Provider AI Engine (auto | ollama | huggingface | gemini)
     ai_provider: str = "auto"
     gemini_api_key: str = Field(
         "",

@@ -54,7 +54,7 @@ def _sender_address() -> str | None:
     from_email = (settings.resend_from_email or "").strip()
     if not _is_valid_email_format(from_email):
         return None
-    from_name = (settings.resend_from_name or "Rovanta").strip()
+    from_name = (settings.resend_from_name or "MyRydeLink").strip()
     return formataddr((from_name, from_email)) if from_name else from_email
 
 
@@ -127,7 +127,7 @@ def _build_html_email(
     frontend = settings.frontend_base_url
     logo_url = f"{frontend}/logo.jpg"
     logo_img = (
-        f'<img src="{html.escape(logo_url, quote=True)}" width="40" height="40" alt="ROVANTA logo" '
+        f'<img src="{html.escape(logo_url, quote=True)}" width="40" height="40" alt="MyRydeLink logo" '
         'style="display:inline-block;vertical-align:middle;width:40px;height:40px;border-radius:10px;'
         'border:1px solid #2b2b2b;background:#ffffff;object-fit:contain;" />'
     )
@@ -192,7 +192,7 @@ def _build_html_email(
 
     note = html.escape(
         footer_note
-        or "ROVANTA Mobility Tanzania · Automated notification. Do not reply with passwords, PINs, or OTPs."
+        or "MyRydeLink Mobility Tanzania · Automated notification. Do not reply with passwords, PINs, or OTPs."
     )
     frontend_host = html.escape(frontend.replace("https://", "").replace("http://", ""))
 
@@ -231,7 +231,7 @@ def _build_html_email(
                   <tr>
                     <td style="vertical-align:middle;">
                       {logo_img}
-                      <span style="display:inline-block;vertical-align:middle;margin-left:10px;font-size:19px;font-weight:800;letter-spacing:0.08em;color:#FFFFFF;">ROVANTA</span>
+                      <span style="display:inline-block;vertical-align:middle;margin-left:10px;font-size:19px;font-weight:800;letter-spacing:0.08em;color:#FFFFFF;">MyRydeLink</span>
                     </td>
                     <td style="text-align:right;vertical-align:middle;">{badge_html}</td>
                   </tr>
@@ -251,7 +251,7 @@ def _build_html_email(
             <tr>
               <td class="rv-px" style="padding:4px 32px 26px 32px;">
                 <p style="margin:16px 0 0 0;font-size:12px;line-height:1.6;color:#78716C;">
-                  Need help? Contact <a href="{html.escape(frontend, quote=True)}/support" target="_blank" rel="noopener noreferrer" style="color:#0A0A0A;text-decoration:underline;">ROVANTA Support</a>.
+                  Need help? Contact <a href="{html.escape(frontend, quote=True)}/support" target="_blank" rel="noopener noreferrer" style="color:#0A0A0A;text-decoration:underline;">MyRydeLink Support</a>.
                 </p>
               </td>
             </tr>
@@ -259,7 +259,7 @@ def _build_html_email(
               <td class="rv-px" style="background-color:#FAF8F3;border-top:1px solid #ECE7DC;padding:18px 32px 20px 32px;">
                 <p style="margin:0;font-size:11px;line-height:1.65;color:#78716C;">{note}</p>
                 <p style="margin:8px 0 0 0;font-size:11px;line-height:1.65;color:#A8A29E;">
-                  ROVANTA Mobility Tanzania ·
+                  MyRydeLink Mobility Tanzania ·
                   <a href="{html.escape(frontend, quote=True)}" target="_blank" rel="noopener noreferrer" style="color:#8A6D2F;text-decoration:none;">{frontend_host}</a>
                 </p>
               </td>
@@ -429,7 +429,7 @@ def send_email_sync(
         "Authorization": f"Bearer {api_key}",
         "Content-Type": "application/json",
         "Accept": "application/json",
-        "User-Agent": "ROVANTA-Email/1.0",
+        "User-Agent": "MyRydeLink-Email/1.0",
     }
 
     max_attempts = max(1, int(settings.resend_max_attempts or 1))
@@ -531,11 +531,11 @@ def build_account_verification_email(
 ) -> dict[str, Any]:
     return {
         "to_email": to_email,
-        "subject": "Verify your ROVANTA email address",
+        "subject": "Verify your MyRydeLink email address",
         "headline": "Verify your email address",
         "badge": "Account Verification",
         "body_lines": [
-            f"Hi {full_name}, welcome to ROVANTA. Please verify your email address to activate your account.",
+            f"Hi {full_name}, welcome to MyRydeLink. Please verify your email address to activate your account.",
             f"Click the secure button below to verify your email. This link expires in {window_label} and can only be used once.",
             "If the button does not work, copy and paste the verification link shown below into your browser. Never share this link or your code with anyone.",
         ],
@@ -549,7 +549,7 @@ def build_account_verification_email(
         "highlight_code": code,
         "highlight_label": "6-Digit Verification Code (optional)",
         "footer_note": (
-            f"ROVANTA Mobility Tanzania · This verification link is single-use and expires in {window_label}. "
+            f"MyRydeLink Mobility Tanzania · This verification link is single-use and expires in {window_label}. "
             "If you did not create this account, you can ignore this email."
         ),
         "delivery_kind": "email_verification",
@@ -570,14 +570,14 @@ def build_welcome_email(
     base = settings.frontend_base_url
     return {
         "to_email": to_email,
-        "subject": "Welcome to Rovanta · Your Account is Ready",
-        "headline": f"Welcome to ROVANTA, {full_name}!",
+        "subject": "Welcome to MyRydeLink · Your Account is Ready",
+        "headline": f"Welcome to MyRydeLink, {full_name}!",
         "badge": "Account Verified",
         "body_lines": [
-            "Your ROVANTA account has been verified successfully.",
+            "Your MyRydeLink account has been verified successfully.",
             "You can now sign in to manage rentals, driver bookings, payments, digital agreements, and receipts.",
         ],
-        "cta_label": "Open ROVANTA",
+        "cta_label": "Open MyRydeLink",
         "cta_url": cta_url or f"{base}/auth",
         "delivery_kind": "transactional",
     }
@@ -597,11 +597,11 @@ def build_password_reset_email(
 ) -> dict[str, Any]:
     return {
         "to_email": to_email,
-        "subject": f"Rovanta Password Reset Code: {code}",
-        "headline": "Reset Your ROVANTA Password",
+        "subject": f"MyRydeLink Password Reset Code: {code}",
+        "headline": "Reset Your MyRydeLink Password",
         "badge": "Password Reset",
         "body_lines": [
-            f"Hi {full_name}, we received a request to reset the password for your ROVANTA account.",
+            f"Hi {full_name}, we received a request to reset the password for your MyRydeLink account.",
             f"Enter the 6-digit verification code below on the login page, or click the secure reset button. Both expire in {expires_minutes} minutes.",
             "If you did not request a password reset, you can safely ignore this email — your password has not changed.",
         ],
@@ -629,20 +629,20 @@ def build_password_changed_email(
     base = settings.frontend_base_url
     is_reset = action == "reset"
     subject = (
-        "Security Alert · Your Rovanta Password Was Reset"
+        "Security Alert · Your MyRydeLink Password Was Reset"
         if is_reset
-        else "Security Alert · Your Rovanta Password Was Changed"
+        else "Security Alert · Your MyRydeLink Password Was Changed"
     )
     headline = "Your Password Has Been Reset" if is_reset else "Password Updated Successfully"
     body_lines = (
         [
-            f"Hi {full_name}, your ROVANTA account password was just reset successfully.",
-            "If you did not perform this reset, please contact ROVANTA support immediately.",
+            f"Hi {full_name}, your MyRydeLink account password was just reset successfully.",
+            "If you did not perform this reset, please contact MyRydeLink support immediately.",
         ]
         if is_reset
         else [
-            f"Hi {full_name}, your ROVANTA account password was just updated.",
-            "If you did not make this change, please contact ROVANTA support immediately.",
+            f"Hi {full_name}, your MyRydeLink account password was just updated.",
+            "If you did not make this change, please contact MyRydeLink support immediately.",
         ]
     )
     return {
@@ -657,7 +657,7 @@ def build_password_changed_email(
         ],
         "cta_label": "Review Account Security",
         "cta_url": f"{base}/auth",
-        "footer_note": "ROVANTA Mobility Tanzania · If this was not you, contact ROVANTA support immediately.",
+        "footer_note": "MyRydeLink Mobility Tanzania · If this was not you, contact MyRydeLink support immediately.",
         "delivery_kind": "security",
     }
 
@@ -677,11 +677,11 @@ def build_driver_registration_email(
     deadline_text = deadline_label or "24 hours"
     return {
         "to_email": to_email,
-        "subject": "Rovanta · Pro Driver Account Activated (24-Hour Verification Window)",
+        "subject": "MyRydeLink · Pro Driver Account Activated (24-Hour Verification Window)",
         "headline": "Complete Your Professional Driver Verification Within 24 Hours",
         "badge": "24h Driver KYC",
         "body_lines": [
-            f"Hi {full_name}, you activated a Professional Driver workspace on ROVANTA.",
+            f"Hi {full_name}, you activated a Professional Driver workspace on MyRydeLink.",
             "For rider and vehicle safety, driver accounts start UNVERIFIED by default. Submit your driving licence, NIDA/Passport, and selfie within 24 hours so an Administrator can verify your profile.",
         ],
         "details": [
@@ -727,10 +727,10 @@ def build_vehicle_registration_email(
     return {
         "to_email": to_email,
         "subject": f"Vehicle Registered · {vehicle_title}",
-        "headline": "Your Vehicle Has Been Registered on ROVANTA",
+        "headline": "Your Vehicle Has Been Registered on MyRydeLink",
         "badge": "Vehicle Registration",
         "body_lines": [
-            f"Hi {full_name}, your vehicle {vehicle_title} has been registered on your ROVANTA fleet.",
+            f"Hi {full_name}, your vehicle {vehicle_title} has been registered on your MyRydeLink fleet.",
             "You can now manage availability, pricing, compliance documents, and incoming booking requests from your Owner Workspace.",
         ],
         "details": details,
@@ -774,7 +774,7 @@ def build_booking_confirmation_email(
         "badge": "Booking Confirmation",
         "body_lines": [
             f"Hi {full_name}, we have received your booking request for {vehicle_title}.",
-            "Your request has been sent to the vehicle owner for approval. You can track status, payment instructions, and your digital agreement in ROVANTA.",
+            "Your request has been sent to the vehicle owner for approval. You can track status, payment instructions, and your digital agreement in MyRydeLink.",
         ],
         "details": details,
         "cta_label": "View Booking & Payment Details",
@@ -807,8 +807,8 @@ def build_security_notification_email(
         "badge": badge,
         "body_lines": body_lines
         or [
-            f"Hi {full_name}, there is an important security update on your ROVANTA account.",
-            "If you did not authorize this activity, contact ROVANTA support immediately.",
+            f"Hi {full_name}, there is an important security update on your MyRydeLink account.",
+            "If you did not authorize this activity, contact MyRydeLink support immediately.",
         ],
         "details": details,
         "cta_label": cta_label or "Open Account Security",

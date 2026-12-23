@@ -1,5 +1,5 @@
 """
-ROVANTA Provider-Independent Location & Routing Service.
+MyRydeLink Provider-Independent Location & Routing Service.
 
 Current free stack:
 - Geocoding / Search: OpenStreetMap Nominatim (Tanzania-biased) + local Tanzania hub index
@@ -99,7 +99,7 @@ async def search_locations(query: str, limit: int = 6) -> list[dict[str, Any]]:
                     "countrycodes": "tz",
                     "addressdetails": 1,
                 },
-                headers={"User-Agent": "ROVANTA-Mobility-Tanzania/1.2 (support@rovanta.tz)"},
+                headers={"User-Agent": "MyRydeLink-Mobility-Tanzania/1.2 (support@myrydelink.com)"},
             )
             if resp.status_code == 200:
                 for item in resp.json():

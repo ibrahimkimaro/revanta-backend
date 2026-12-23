@@ -19,10 +19,20 @@ from app.security import hash_password_strong, verify_password_strong
 
 bearer_scheme = HTTPBearer(auto_error=False)
 SESSION_KEY_PREFIX = "rovanta:session:"
+REVOKED_SESSION_PREFIX = "rovanta:revoked:"
+MOBILE_SESSION_TTL_SECONDS = 90 * 24 * 60 * 60  # 90-day sliding access token
+MOBILE_REFRESH_TTL_SECONDS = 3650 * 24 * 60 * 60  # 10 years (stays signed in forever until explicit Sign Out)
 
 
 def session_ttl_seconds() -> int:
     return max(60, int(settings.session_timeout_seconds))
+
+
+def session_ttl_for_client(is_mobile: bool = False) -> int:
+    """Web uses configured idle timeout (15 min); native mobile stays signed in (30 days sliding)."""
+    if is_mobile:
+        return MOBILE_SESSION_TTL_SECONDS
+    return session_ttl_seconds()
 
 
 def hash_password(password: str) -> str:
@@ -43,12 +53,15 @@ async def create_session_token(
     user: User,
     ttl_seconds: int | None = None,
     existing_sid: str | None = None,
+    is_mobile: bool = False,
 ) -> tuple[str, str, int]:
     """
     Create a session-bound JWT for the active session key (`sid`).
-    Returns (access_token, sid, expires_at_unix_seconds).
+    Web sessions enforce strict Redis TTL (15 min idle).
+    Mobile sessions (`client: "mobile"`) persist across server/Redis restarts for 90 days
+    until the user explicitly signs out.
     """
-    ttl = ttl_seconds or session_ttl_seconds()
+    ttl = ttl_seconds or session_ttl_for_client(is_mobile)
     sid = existing_sid or secrets.token_hex(16)
     exp = int(time.time()) + ttl
     payload = {
@@ -56,15 +69,53 @@ async def create_session_token(
         "email": user.email,
         "username": user.username,
         "sid": sid,
+        "client": "mobile" if is_mobile else "web",
         "exp": exp,
     }
     token = jwt.encode(payload, settings.jwt_secret, algorithm="HS256")
     try:
         await redis_client.set(f"{SESSION_KEY_PREFIX}{sid}", str(user.id), ex=ttl)
     except Exception:
-        # JWT exp still strictly enforces the configured session timeout if Redis is unreachable
         pass
     return token, sid, exp
+
+
+def create_mobile_refresh_token(user: User, sid: str) -> str:
+    """Long-lived (10-year) mobile refresh token; valid forever until explicit Sign Out."""
+    payload = {
+        "sub": str(user.id),
+        "sid": sid,
+        "type": "refresh",
+        "client": "mobile",
+        "exp": int(time.time()) + MOBILE_REFRESH_TTL_SECONDS,
+    }
+    return jwt.encode(payload, settings.jwt_secret, algorithm="HS256")
+
+
+async def validate_mobile_refresh_token(refresh_token: str, db: AsyncSession) -> User:
+    try:
+        payload = jwt.decode(refresh_token, settings.jwt_secret, algorithms=["HS256"])
+        if payload.get("type") != "refresh":
+            raise HTTPException(status_code=401, detail="Invalid refresh token type.")
+        user_id = UUID(payload["sub"])
+        sid = payload.get("sid")
+    except Exception:
+        raise HTTPException(status_code=401, detail="Invalid or expired refresh token.")
+
+    if sid:
+        try:
+            if await redis_client.get(f"{REVOKED_SESSION_PREFIX}{sid}"):
+                raise HTTPException(status_code=401, detail="Session signed out.")
+        except HTTPException:
+            raise
+        except Exception:
+            pass
+
+    user = (await db.execute(select(User).where(User.id == user_id))).scalar_one_or_none()
+    if not user or not user.account_verified:
+        raise HTTPException(status_code=401, detail="Account unavailable.")
+    setattr(user, "_session_sid", sid)
+    return user
 
 
 async def revoke_session_sid(sid: str | None) -> None:
@@ -72,6 +123,8 @@ async def revoke_session_sid(sid: str | None) -> None:
         return
     try:
         await redis_client.delete(f"{SESSION_KEY_PREFIX}{sid}")
+        # Also mark explicitly revoked so mobile JWTs stop working immediately after Sign Out
+        await redis_client.set(f"{REVOKED_SESSION_PREFIX}{sid}", "1", ex=MOBILE_SESSION_TTL_SECONDS)
     except Exception:
         pass
 
@@ -115,10 +168,11 @@ async def _validate_payload(token_str: str) -> tuple[UUID, str | None]:
         payload = jwt.decode(token_str, settings.jwt_secret, algorithms=["HS256"])
         user_id = UUID(payload["sub"])
         sid = payload.get("sid")
+        client_type = payload.get("client", "web")
     except jwt.ExpiredSignatureError:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Session timed out after 10 minutes of inactivity. Please sign in again.",
+            detail="Session timed out. Please sign in again.",
         )
     except Exception:
         raise HTTPException(
@@ -128,12 +182,20 @@ async def _validate_payload(token_str: str) -> tuple[UUID, str | None]:
 
     if sid:
         try:
-            active_uid = await redis_client.get(f"{SESSION_KEY_PREFIX}{sid}")
-            if not active_uid or active_uid != str(user_id):
+            # Explicit Sign Out revokes both Web and Mobile tokens immediately
+            if await redis_client.get(f"{REVOKED_SESSION_PREFIX}{sid}"):
                 raise HTTPException(
                     status_code=status.HTTP_401_UNAUTHORIZED,
-                    detail="Session timed out or signed out. Please sign in again.",
+                    detail="Signed out. Please sign in again.",
                 )
+            # Only Web sessions require live Redis presence; Mobile sessions survive Render/Redis restarts!
+            if client_type != "mobile":
+                active_uid = await redis_client.get(f"{SESSION_KEY_PREFIX}{sid}")
+                if not active_uid or active_uid != str(user_id):
+                    raise HTTPException(
+                        status_code=status.HTTP_401_UNAUTHORIZED,
+                        detail="Session timed out or signed out. Please sign in again.",
+                    )
         except HTTPException:
             raise
         except Exception:

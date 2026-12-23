@@ -102,6 +102,7 @@ class LoginRequest(BaseModel):
 
 class AuthResponse(BaseModel):
     access_token: str
+    refresh_token: str | None = None
     chat_token: str
     session_timeout_seconds: int = 600
     expires_at: int | None = None
@@ -166,6 +167,7 @@ class OwnerBadge(BaseModel):
 
 
 class VehicleCreate(BaseModel):
+    business_id: UUID | None = None
     title: str = Field(min_length=3, max_length=160)
     make: str
     model: str
@@ -178,8 +180,20 @@ class VehicleCreate(BaseModel):
     city: str = "Dar es Salaam"
     operating_zone: str = "Upcountry Paved Roads"
     cross_border_allowed: bool = False
+    travel_scope: str = Field(
+        default="ALL_TANZANIA",
+        pattern="^(ALL_TANZANIA|INCLUDE_REGIONS|EXCLUDE_REGIONS|CITY_ONLY)$",
+    )
+    allowed_regions: list[str] = Field(default_factory=list)
+    excluded_regions: list[str] = Field(default_factory=list)
     rental_mode: str = Field(default="both", pattern="^(self_drive|chauffeur|both)$")
+    pricing_modes: list[str] = Field(default_factory=lambda: ["daily"])
     daily_rate_tzs: int = Field(gt=0)
+    hourly_rate_tzs: int | None = Field(default=None, ge=0)
+    min_hours: int = Field(default=2, ge=1, le=24)
+    per_km_rate_tzs: int | None = Field(default=None, ge=0)
+    base_trip_fee_tzs: int = Field(default=0, ge=0)
+    use_cases: list[str] = Field(default_factory=list)
     weekly_rate_tzs: int | None = None
     monthly_rate_tzs: int | None = None
     deposit_tzs: int = Field(default=300000, ge=0)
@@ -217,8 +231,17 @@ class VehicleUpdate(BaseModel):
     city: str | None = None
     operating_zone: str | None = None
     cross_border_allowed: bool | None = None
+    travel_scope: str | None = None
+    allowed_regions: list[str] | None = None
+    excluded_regions: list[str] | None = None
     rental_mode: str | None = None
+    pricing_modes: list[str] | None = None
     daily_rate_tzs: int | None = None
+    hourly_rate_tzs: int | None = None
+    min_hours: int | None = None
+    per_km_rate_tzs: int | None = None
+    base_trip_fee_tzs: int | None = None
+    use_cases: list[str] | None = None
     weekly_rate_tzs: int | None = None
     monthly_rate_tzs: int | None = None
     deposit_tzs: int | None = None
@@ -247,6 +270,7 @@ class VehicleOut(BaseModel):
     id: UUID
     slug: str
     owner_id: UUID
+    business_id: UUID | None = None
     title: str
     make: str
     model: str
@@ -259,8 +283,17 @@ class VehicleOut(BaseModel):
     city: str
     operating_zone: str
     cross_border_allowed: bool
+    travel_scope: str = "ALL_TANZANIA"
+    allowed_regions: list[str] = []
+    excluded_regions: list[str] = []
     rental_mode: str
+    pricing_modes: list[str] = ["daily"]
     daily_rate_tzs: int
+    hourly_rate_tzs: int | None = None
+    min_hours: int = 2
+    per_km_rate_tzs: int | None = None
+    base_trip_fee_tzs: int = 0
+    use_cases: list[str] = []
     weekly_rate_tzs: int | None = None
     monthly_rate_tzs: int | None = None
     deposit_tzs: int
@@ -313,6 +346,14 @@ class BookingCreate(BaseModel):
     pickup_city: str
     dropoff_city: str
     rental_mode: str = Field(default="self_drive", pattern="^(self_drive|chauffeur)$")
+    pricing_mode: str = Field(default="daily", pattern="^(daily|hourly|per_km)$")
+    estimated_hours: int | None = Field(default=None, ge=1, le=240)
+    estimated_km: float | None = Field(default=None, ge=1, le=20000)
+    channel: str = Field(
+        default="marketplace",
+        pattern="^(marketplace|white_label_web|mobile_app|widget|api)$",
+    )
+    hold_id: UUID | None = None
     intended_zone: str = "Upcountry Paved Roads"
     cross_border_requested: bool = False
     addon_ids: list[UUID] = Field(default_factory=list)

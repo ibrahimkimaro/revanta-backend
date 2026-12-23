@@ -948,11 +948,11 @@ async def send_driver_phone_otp(
 
     sent, err = await send_email_async(
         to_email=current_user.email,
-        subject=f"Rovanta Driver Verification OTP: {code}",
+        subject=f"MyRydeLink Driver Verification OTP: {code}",
         headline="Verify Your Driver Phone & Identity",
         badge="Driver KYC",
         body_lines=[
-            f"Use this 6-digit verification code to confirm your contact number ({current_user.phone or 'registered phone'}) for your ROVANTA Professional Driver application.",
+            f"Use this 6-digit verification code to confirm your contact number ({current_user.phone or 'registered phone'}) for your MyRydeLink Professional Driver application.",
             "This code expires in 10 minutes.",
         ],
         highlight_code=code,

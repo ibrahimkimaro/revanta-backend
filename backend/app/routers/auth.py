@@ -13,13 +13,16 @@ from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.auth import (
+    create_mobile_refresh_token,
     create_session_token,
     generate_chat_token,
     get_current_user,
     get_user_from_token_str,
     hash_password,
     revoke_session_sid,
+    session_ttl_for_client,
     session_ttl_seconds,
+    validate_mobile_refresh_token,
     verify_password,
     verify_password_with_upgrade,
 )
@@ -81,6 +84,11 @@ from app.services.sms_service import sms_delivery_ready
 router = APIRouter(prefix="/api/auth", tags=["auth"])
 REMEMBER_COOKIE_NAME = "rovanta_remember"
 REMEMBER_COOKIE_PATH = "/api/auth"
+
+
+def _is_mobile_client(request: Request) -> bool:
+    platform = (request.headers.get("x-client-platform") or "").strip().lower()
+    return platform in {"mobile", "ios", "android", "expo"}
 
 
 def _remember_token_key(raw_token: str) -> str:
@@ -204,7 +212,9 @@ async def _issue_verified_session(
     response: Response,
     remember_me: bool,
 ) -> AuthResponse:
-    access_token, _sid, exp = await create_session_token(user)
+    is_mob = _is_mobile_client(request)
+    ttl = session_ttl_for_client(is_mob)
+    access_token, sid, exp = await create_session_token(user, ttl_seconds=ttl, is_mobile=is_mob)
     if remember_me:
         await _set_remember_cookie(request, response, user)
     else:
@@ -213,8 +223,9 @@ async def _issue_verified_session(
     schedule_email(send_welcome_email(to_email=user.email, full_name=user.full_name))
     return AuthResponse(
         access_token=access_token,
-        chat_token=generate_chat_token(user),
-        session_timeout_seconds=session_ttl_seconds(),
+        refresh_token=create_mobile_refresh_token(user, sid) if is_mob else None,
+        chat_token=generate_chat_token(user, ttl_seconds=ttl + 60),
+        session_timeout_seconds=ttl,
         expires_at=exp,
         user=_serialize_user_public(user),
     )
@@ -298,7 +309,7 @@ async def register(
     )
     db.add(user)
     await db.flush()
-    db.add(Profile(user_id=user.id, bio=f"ROVANTA {payload.account_type} member"))
+    db.add(Profile(user_id=user.id, bio=f"MyRydeLink {payload.account_type} member"))
     delivery = await issue_account_otp(user, db=db)
     await db.commit()
     await db.refresh(user)
@@ -346,15 +357,18 @@ async def login(
         user.password_hash = hash_password(payload.password)
         await db.commit()
 
-    access_token, _sid, exp = await create_session_token(user)
+    is_mob = _is_mobile_client(request)
+    ttl = session_ttl_for_client(is_mob)
+    access_token, sid, exp = await create_session_token(user, ttl_seconds=ttl, is_mobile=is_mob)
     if payload.remember_me:
         await _set_remember_cookie(request, response, user)
     else:
         await _clear_remember_cookie(request, response)
     return AuthResponse(
         access_token=access_token,
-        chat_token=generate_chat_token(user),
-        session_timeout_seconds=session_ttl_seconds(),
+        refresh_token=create_mobile_refresh_token(user, sid) if is_mob else None,
+        chat_token=generate_chat_token(user, ttl_seconds=ttl + 60),
+        session_timeout_seconds=ttl,
         expires_at=exp,
         user=_serialize_user_public(user),
     )
@@ -498,18 +512,37 @@ async def refresh_session(
             _remember_token_key(request.cookies[REMEMBER_COOKIE_NAME])
         )
         remembered_user = stored_user_id == str(current_user.id)
+    if current_user is None:
+        raw_refresh = request.headers.get("x-refresh-token")
+        if not raw_refresh:
+            try:
+                body_json = await request.json()
+                if isinstance(body_json, dict):
+                    raw_refresh = body_json.get("refresh_token")
+            except Exception:
+                raw_refresh = None
+        if raw_refresh:
+            current_user = await validate_mobile_refresh_token(str(raw_refresh), db)
     if current_user is None or not current_user.account_verified:
         await _clear_remember_cookie(request, response)
         raise HTTPException(status_code=401, detail="A valid remembered session is not available.")
 
     existing_sid = getattr(current_user, "_session_sid", None)
-    access_token, _sid, exp = await create_session_token(current_user, existing_sid=existing_sid)
+    is_mob = _is_mobile_client(request)
+    ttl = session_ttl_for_client(is_mob)
+    access_token, sid, exp = await create_session_token(
+        current_user,
+        ttl_seconds=ttl,
+        existing_sid=existing_sid,
+        is_mobile=is_mob,
+    )
     if remembered_user:
         await _touch_remember_cookie(request, response, current_user)
     return AuthResponse(
         access_token=access_token,
-        chat_token=generate_chat_token(current_user),
-        session_timeout_seconds=session_ttl_seconds(),
+        refresh_token=create_mobile_refresh_token(current_user, sid) if is_mob else None,
+        chat_token=generate_chat_token(current_user, ttl_seconds=ttl + 60),
+        session_timeout_seconds=ttl,
         expires_at=exp,
         user=_serialize_user_public(current_user),
     )
@@ -742,11 +775,11 @@ async def update_profile(
                 send_security_notification_email(
                     to_email=target,
                     full_name=current_user.full_name,
-                    subject="Security Notice · Your Rovanta Email Address Was Updated",
+                    subject="Security Notice · Your MyRydeLink Email Address Was Updated",
                     headline="Account Email Address Updated",
                     body_lines=[
-                        f"Hi {current_user.full_name}, the email address on your ROVANTA account was changed.",
-                        "If you did not authorize this change, please contact ROVANTA support immediately.",
+                        f"Hi {current_user.full_name}, the email address on your MyRydeLink account was changed.",
+                        "If you did not authorize this change, please contact MyRydeLink support immediately.",
                     ],
                     details=[
                         ("Previous Email", old_email),
@@ -1126,11 +1159,11 @@ async def activate_account_role(
             )
             fire_and_forget_email(
                 to_email=current_user.email,
-                subject="Rovanta · Vehicle Owner Account Activated (24-Hour Verification Window)",
+                subject="MyRydeLink · Vehicle Owner Account Activated (24-Hour Verification Window)",
                 headline="Your Vehicle Owner Account is Ready for Onboarding",
                 badge="24h Verification Window",
                 body_lines=[
-                    f"Hi {current_user.full_name}, you just activated a Vehicle Owner workspace on ROVANTA.",
+                    f"Hi {current_user.full_name}, you just activated a Vehicle Owner workspace on MyRydeLink.",
                     "For platform security, your Owner account starts as UNVERIFIED by default. You have 1 day (24 hours) to add your vehicle details, compliance documents, and submit for verification.",
                 ],
                 details=[
@@ -1207,7 +1240,7 @@ async def activate_account_role(
                     user_id=current_user.id,
                     kind="role_activated",
                     title="Renter Workspace Activated",
-                    body="You are clear to search and book verified vehicles (cars, trucks, motorcycles, boats, aircraft & more) on ROVANTA.",
+                    body="You are clear to search and book verified vehicles (cars, trucks, motorcycles, boats, aircraft & more) on MyRydeLink.",
                     link="/renter",
                     is_read=False,
                 )
@@ -1285,7 +1318,7 @@ async def passkey_register_options(
     return {
         "challenge": challenge,
         "rp_id": rp_id,
-        "rp_name": "ROVANTA",
+        "rp_name": "MyRydeLink",
         "user": {
             "id": str(current_user.id),
             "name": current_user.email,
@@ -1420,9 +1453,11 @@ async def passkey_login_verify(
     if not user:
         raise HTTPException(status_code=404, detail="No account matches this Passkey.")
     if user.verification_status == "SUSPENDED":
-        raise HTTPException(status_code=403, detail="This account is suspended. Contact ROVANTA support.")
+        raise HTTPException(status_code=403, detail="This account is suspended. Contact MyRydeLink support.")
 
-    access_token, _sid, exp = await create_session_token(user)
+    is_mob = _is_mobile_client(request)
+    ttl = session_ttl_for_client(is_mob)
+    access_token, _sid, exp = await create_session_token(user, ttl_seconds=ttl, is_mobile=is_mob)
     if payload.remember_me:
         await _set_remember_cookie(request, response, user)
     else:
@@ -1430,8 +1465,8 @@ async def passkey_login_verify(
 
     return AuthResponse(
         access_token=access_token,
-        chat_token=generate_chat_token(user),
-        session_timeout_seconds=session_ttl_seconds(),
+        chat_token=generate_chat_token(user, ttl_seconds=ttl + 60),
+        session_timeout_seconds=ttl,
         expires_at=exp,
         user=_serialize_user_public(user),
     )

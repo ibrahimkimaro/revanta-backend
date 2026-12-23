@@ -1,5 +1,5 @@
 """
-ROVANTA Defense-in-Depth Security Core (OWASP Top 10 Aligned).
+MyRydeLink Defense-in-Depth Security Core (OWASP Top 10 Aligned).
 
 Implements:
 - Memory-hard password hashing (scrypt N=32768, r=8, p=1) with backward-compatible PBKDF2-SHA256 verification

@@ -24,11 +24,11 @@ DEFAULT_ROVANTA_COLLECTION_INFO = {
     "lipa_namba": "5589021",
     "mpesa_number": "+255 754 000 900",
     "airtel_number": "+255 688 000 900",
-    "account_name": "ROVANTA MOBILITY TANZANIA LTD",
+    "account_name": "MyRydeLink MOBILITY TANZANIA LTD",
     "bank_name": "CRDB Bank Tanzania",
     "bank_account": "0150 8821 4400",
     "instructions": (
-        "Pay your ROVANTA commission balance or subscription via M-Pesa Lipa Namba / Mobile Money, "
+        "Pay your MyRydeLink commission balance or subscription via M-Pesa Lipa Namba / Mobile Money, "
         "then enter your sending mobile number below for instant verification."
     ),
 }
@@ -44,7 +44,7 @@ async def get_rovanta_collection_info(db: AsyncSession) -> dict:
 
 
 async def ensure_default_monetization_data(db: AsyncSession) -> None:
-    """Idempotently seed configurable commission rules, subscription plans, and ROVANTA payout instructions."""
+    """Idempotently seed configurable commission rules, subscription plans, and MyRydeLink payout instructions."""
     # 1. Commission rules
     default_rules = [
         {
@@ -125,7 +125,7 @@ async def ensure_default_monetization_data(db: AsyncSession) -> None:
                     "Top-ranked Featured Pro Driver badge in discovery",
                     "Priority matching for corporate & airport trips",
                     "Detailed monthly earnings & tax-ready reports",
-                    "Dedicated ROVANTA Support Agent assistance",
+                    "Dedicated MyRydeLink Support Agent assistance",
                 ],
             },
         },
@@ -133,7 +133,7 @@ async def ensure_default_monetization_data(db: AsyncSession) -> None:
             "code": "owner_free",
             "name": "Owner Starter",
             "target_role": "individual_owner",
-            "description": "List your personal vehicle on ROVANTA for free and pay only per completed booking.",
+            "description": "List your personal vehicle on MyRydeLink for free and pay only per completed booking.",
             "monthly_price_tzs": 0,
             "annual_price_tzs": 0,
             "grace_period_days": 5,
@@ -197,7 +197,7 @@ async def ensure_default_monetization_data(db: AsyncSession) -> None:
                     "Up to 30 active fleet vehicles",
                     "6 Featured Spotlight listings & agency storefront",
                     "Corporate LPO & TRA-ready custom invoicing",
-                    "Dedicated ROVANTA Account & Support Manager",
+                    "Dedicated MyRydeLink Account & Support Manager",
                 ],
             },
         },
@@ -233,7 +233,7 @@ async def ensure_default_monetization_data(db: AsyncSession) -> None:
         if not exists:
             db.add(SubscriptionPlan(**p))
 
-    # 3. ROVANTA collection instructions setting
+    # 3. MyRydeLink collection instructions setting
     col = (
         await db.execute(select(PlatformSetting).where(PlatformSetting.key == "rovanta_collection_account"))
     ).scalar_one_or_none()

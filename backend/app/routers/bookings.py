@@ -4,7 +4,7 @@ import random
 import secrets
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fastapi.responses import Response
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -13,7 +13,13 @@ from sqlalchemy.orm import selectinload
 from app.auth import get_current_user
 from app.config import settings
 from app.database import get_db
-from app.models import Booking, BookingPayment, DigitalReceipt, Notification, User, Vehicle
+from app.models import Booking, BookingHold, BookingPayment, DigitalReceipt, Notification, User, Vehicle
+from app.services.booking_engine import (
+    assert_vehicle_available,
+    calculate_booking_quote,
+    create_booking_hold,
+    lock_vehicle_for_booking,
+)
 from app.services.email_service import (
     fire_and_forget_email,
     schedule_email,
@@ -27,6 +33,7 @@ from app.services.payment_service import (
     record_payment_audit,
 )
 from app.services.storage_service import StorageError, storage_service
+from app.services.tenant_service import get_authorized_business_ids, require_business_access
 from app.schemas import (
     BookingCreate,
     BookingExtendRequest,
@@ -228,7 +235,7 @@ def _generate_car_specific_agreement(
         else ""
     )
     return (
-        f"ROVANTA VEHICLE-SPECIFIC RENTAL AGREEMENT ({booking_ref})\n"
+        f"MyRydeLink VEHICLE-SPECIFIC RENTAL AGREEMENT ({booking_ref})\n"
         f"Governed by the Laws of the United Republic of Tanzania & Electronic Transactions Act\n\n"
         f"1. PARTIES & VEHICLE SPECIFICATION\n"
         f"   - Fleet Owner / Lessor: {owner_name}\n"
@@ -274,91 +281,124 @@ async def _load_booking(db: AsyncSession, booking_id: UUID) -> Booking:
     return booking
 
 
+@router.post("/quote")
+async def get_booking_quote(
+    payload: BookingCreate,
+    db: AsyncSession = Depends(get_db),
+):
+    """Centralized multi-channel price & availability quote (Daily, Hourly, Per-KM / Moving)."""
+    vehicle = (
+        await db.execute(
+            select(Vehicle)
+            .options(selectinload(Vehicle.addons))
+            .where(Vehicle.id == payload.vehicle_id)
+        )
+    ).scalar_one_or_none()
+    if not vehicle or not vehicle.is_available:
+        raise HTTPException(status_code=404, detail="Vehicle is unavailable")
+
+    await assert_vehicle_available(db, vehicle.id, payload.start_date, payload.end_date)
+    return calculate_booking_quote(
+        vehicle,
+        start_date=payload.start_date,
+        end_date=payload.end_date,
+        pricing_mode=payload.pricing_mode,
+        estimated_hours=payload.estimated_hours,
+        estimated_km=payload.estimated_km,
+        rental_mode=payload.rental_mode,
+        pickup_city=payload.pickup_city,
+        dropoff_city=payload.dropoff_city,
+        addon_ids=payload.addon_ids,
+    )
+
+
+@router.post("/holds", status_code=status.HTTP_201_CREATED)
+async def create_temporary_hold(
+    payload: BookingCreate,
+    hold_minutes: int = Query(default=15, ge=5, le=60),
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Atomically lock vehicle dates for 15 minutes during checkout to prevent double bookings."""
+    hold = await create_booking_hold(
+        db,
+        vehicle_id=payload.vehicle_id,
+        user_id=current_user.id,
+        start_date=payload.start_date,
+        end_date=payload.end_date,
+        channel=payload.channel,
+        hold_minutes=hold_minutes,
+    )
+    return {
+        "hold_id": str(hold.id),
+        "vehicle_id": str(hold.vehicle_id),
+        "start_date": hold.start_date.isoformat(),
+        "end_date": hold.end_date.isoformat(),
+        "expires_at": hold.expires_at.isoformat(),
+        "status": hold.status,
+    }
+
+
 @router.post("", response_model=BookingOut, status_code=status.HTTP_201_CREATED)
 async def create_booking(
     payload: BookingCreate,
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    if payload.end_date <= payload.start_date:
+    if payload.pricing_mode == "daily" and payload.end_date <= payload.start_date:
         raise HTTPException(status_code=400, detail="Return date must be after pickup date")
+    if payload.end_date < payload.start_date:
+        raise HTTPException(status_code=400, detail="Return date cannot be before pickup date")
 
-    vehicle = (
-        await db.execute(
-            select(Vehicle)
-            .options(selectinload(Vehicle.addons), selectinload(Vehicle.owner))
-            .where(Vehicle.id == payload.vehicle_id)
-        )
-    ).scalar_one_or_none()
-    if not vehicle or not vehicle.is_available:
-        raise HTTPException(status_code=404, detail="Vehicle is unavailable")
+    # PostgreSQL row-level lock (SELECT ... FOR UPDATE) prevents concurrent double bookings
+    vehicle = await lock_vehicle_for_booking(db, payload.vehicle_id)
     if vehicle.owner_id == current_user.id:
         raise HTTPException(status_code=400, detail="You cannot rent your own vehicle.")
 
-    # Check date overlap with confirmed/active rentals while ALLOWING early/advance bookings on free dates!
-    confirmed_existing = (
-        await db.execute(
-            select(Booking)
-            .where(
-                Booking.vehicle_id == vehicle.id,
-                Booking.status.in_(["OWNER_APPROVED", "READY_FOR_HANDOVER", "ACTIVE"]),
-                Booking.start_date <= payload.end_date,
-                Booking.end_date >= payload.start_date,
+    # Centralized check across Confirmed Bookings, Blocked Dates & Temporary Holds
+    await assert_vehicle_available(
+        db,
+        vehicle.id,
+        payload.start_date,
+        payload.end_date,
+        exclude_hold_id=payload.hold_id,
+        requester_user_id=current_user.id,
+    )
+
+    quote = calculate_booking_quote(
+        vehicle,
+        start_date=payload.start_date,
+        end_date=payload.end_date,
+        pricing_mode=payload.pricing_mode,
+        estimated_hours=payload.estimated_hours,
+        estimated_km=payload.estimated_km,
+        rental_mode=payload.rental_mode,
+        pickup_city=payload.pickup_city,
+        dropoff_city=payload.dropoff_city,
+        addon_ids=payload.addon_ids,
+    )
+    base_amount = quote["base_amount_tzs"]
+    selected_addons = quote["selected_addons"]
+    addons_amount = quote["addons_amount_tzs"]
+    one_way_fee = quote["one_way_fee_tzs"]
+    deposit = quote["deposit_tzs"]
+    total = quote["total_amount_tzs"]
+
+    if payload.hold_id:
+        hold_row = (
+            await db.execute(
+                select(BookingHold).where(
+                    BookingHold.id == payload.hold_id,
+                    BookingHold.user_id == current_user.id,
+                    BookingHold.status == "ACTIVE",
+                )
             )
-            .order_by(Booking.end_date.desc())
-        )
-    ).scalars().all()
-    if confirmed_existing:
-        latest_end = max(
-            (
-                b.current_return_deadline.date()
-                if b.current_return_deadline and b.current_return_deadline.date() > b.end_date
-                else b.end_date
-            )
-            for b in confirmed_existing
-        )
-        next_free = latest_end + timedelta(days=1)
-        raise HTTPException(
-            status_code=409,
-            detail=(
-                f"This vehicle is already booked through {latest_end.isoformat()}. "
-                f"You can book early starting from {next_free.isoformat()}."
-            ),
-        )
-
-    days = (payload.end_date - payload.start_date).days
-    base_amount = days * vehicle.daily_rate_tzs
-    if days >= 7 and vehicle.weekly_rate_tzs:
-        weeks, rem = divmod(days, 7)
-        base_amount = weeks * vehicle.weekly_rate_tzs + rem * vehicle.daily_rate_tzs
-
-    if payload.rental_mode == "chauffeur" and vehicle.rental_mode != "chauffeur":
-        base_amount += days * vehicle.chauffeur_daily_tzs
-
-    addon_map = {a.id: a for a in vehicle.addons}
-    selected_addons = []
-    addons_amount = 0
-    for aid in payload.addon_ids:
-        addon = addon_map.get(aid)
-        if addon:
-            cost = addon.price_tzs * days if addon.pricing_type == "daily" else addon.price_tzs
-            addons_amount += cost
-            selected_addons.append(
-                {
-                    "id": str(addon.id),
-                    "name_en": addon.name_en,
-                    "name_sw": addon.name_sw,
-                    "pricing_type": addon.pricing_type,
-                    "cost_tzs": cost,
-                }
-            )
-
-    one_way_fee = vehicle.one_way_fee_tzs if payload.dropoff_city != payload.pickup_city else 0
-    deposit = vehicle.deposit_tzs
-    total = base_amount + addons_amount + one_way_fee + deposit
+        ).scalar_one_or_none()
+        if hold_row:
+            hold_row.status = "CONVERTED"
 
     booking_ref = f"RVT-{secrets.token_hex(3).upper()}"
-    owner_label = (vehicle.owner.business_name or vehicle.owner.full_name) if vehicle.owner else "ROVANTA Fleet Owner"
+    owner_label = (vehicle.owner.business_name or vehicle.owner.full_name) if vehicle.owner else "MyRydeLink Fleet Owner"
     auto_agreement = _generate_car_specific_agreement(
         vehicle=vehicle,
         booking_ref=booking_ref,
@@ -385,6 +425,11 @@ async def create_booking(
         vehicle_id=vehicle.id,
         renter_id=current_user.id,
         owner_id=vehicle.owner_id,
+        business_id=vehicle.business_id,
+        channel=payload.channel,
+        pricing_mode=quote["pricing_mode"],
+        estimated_hours=payload.estimated_hours,
+        estimated_km=payload.estimated_km,
         start_date=payload.start_date,
         end_date=payload.end_date,
         pickup_city=payload.pickup_city,
@@ -500,15 +545,29 @@ async def create_booking(
 
 @router.get("", response_model=list[BookingOut])
 async def list_my_bookings(
+    business_id: UUID | None = Query(default=None),
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    stmt = (
-        select(Booking)
-        .options(selectinload(Booking.vehicle), selectinload(Booking.renter), selectinload(Booking.owner))
-        .where(or_(Booking.renter_id == current_user.id, Booking.owner_id == current_user.id))
-        .order_by(Booking.created_at.desc())
-    )
+    if business_id:
+        await require_business_access(db, current_user, business_id, "bookings:read")
+        stmt = (
+            select(Booking)
+            .options(selectinload(Booking.vehicle), selectinload(Booking.renter), selectinload(Booking.owner))
+            .where(Booking.business_id == business_id)
+            .order_by(Booking.created_at.desc())
+        )
+    else:
+        auth_biz_ids = await get_authorized_business_ids(db, current_user, "bookings:read")
+        filters = [Booking.renter_id == current_user.id, Booking.owner_id == current_user.id]
+        if auth_biz_ids:
+            filters.append(Booking.business_id.in_(auth_biz_ids))
+        stmt = (
+            select(Booking)
+            .options(selectinload(Booking.vehicle), selectinload(Booking.renter), selectinload(Booking.owner))
+            .where(or_(*filters))
+            .order_by(Booking.created_at.desc())
+        )
     rows = (await db.execute(stmt)).scalars().all()
     receipts = (
         await db.execute(
@@ -846,7 +905,7 @@ async def send_signing_otp(
     car_name = booking.vehicle.title if booking.vehicle else "Vehicle Rental"
     email_sent, email_err = await send_email_async(
         to_email=current_user.email,
-        subject=f"Your Rovanta Signing Code: {code} ({booking.booking_ref})",
+        subject=f"Your MyRydeLink Signing Code: {code} ({booking.booking_ref})",
         headline="Digital Agreement Verification Code",
         badge="OTP Security",
         body_lines=[

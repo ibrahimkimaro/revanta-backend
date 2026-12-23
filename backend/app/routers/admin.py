@@ -939,7 +939,7 @@ async def admin_update_user(
         notif_titles = {
             "VERIFIED": "Identity Verified ✓ — NIDA / Licence Approved",
             "REJECTED": "Identity Verification Needs Correction",
-            "SUSPENDED": "Account Suspended by ROVANTA Administration",
+            "SUSPENDED": "Account Suspended by MyRydeLink Administration",
             "PENDING_REVIEW": "Identity Verification Moved to Review",
             "UNVERIFIED": "Identity Verification Status Reset",
             "EXPIRED": "Identity Document Expired — Re-verification Required",
@@ -947,8 +947,8 @@ async def admin_update_user(
         notif_bodies = {
             "VERIFIED": f"Your submitted credentials (NIDA / Driving Licence) have been verified by {admin.full_name}. Full platform trust badge is now active.",
             "REJECTED": f"Your KYC details could not be verified. {user.kyc_review_note or 'Please review your NIDA / Driving Licence number in Settings and resubmit.'}",
-            "SUSPENDED": f"Your account has been suspended. {user.kyc_review_note or 'Contact ROVANTA support for assistance.'}",
-            "PENDING_REVIEW": "Your identity verification is currently under live review by the ROVANTA compliance team.",
+            "SUSPENDED": f"Your account has been suspended. {user.kyc_review_note or 'Contact MyRydeLink support for assistance.'}",
+            "PENDING_REVIEW": "Your identity verification is currently under live review by the MyRydeLink compliance team.",
             "UNVERIFIED": "Please submit your NIDA / Passport or Driving Licence in Account Settings to get verified.",
             "EXPIRED": "Your identity or licence verification has expired. Please update your details in Settings.",
         }
@@ -1024,11 +1024,11 @@ async def admin_update_user(
     if status_changed and user.verification_status in ("VERIFIED", "REJECTED", "SUSPENDED"):
         fire_and_forget_email(
             to_email=user.email,
-            subject=f"ROVANTA Verification Update · {user.verification_status.replace('_', ' ')}",
+            subject=f"MyRydeLink Verification Update · {user.verification_status.replace('_', ' ')}",
             headline=f"Account Verification: {user.verification_status.replace('_', ' ')}",
             badge="KYC Verification",
             body_lines=[
-                f"Hi {user.full_name}, your ROVANTA identity verification status was updated to {user.verification_status.replace('_', ' ')}.",
+                f"Hi {user.full_name}, your MyRydeLink identity verification status was updated to {user.verification_status.replace('_', ' ')}.",
                 user.kyc_review_note
                 or (
                     "Your NIDA / Driving Licence credentials have been approved by our compliance team."
@@ -1042,7 +1042,7 @@ async def admin_update_user(
                 ("Driving Licence", user.driving_licence_no or "Not provided"),
                 ("Reviewed By", admin.full_name),
             ],
-            cta_label="Open ROVANTA",
+            cta_label="Open MyRydeLink",
             cta_url=f"{settings.frontend_base_url}/{'owner' if user.account_type == 'business' else 'renter'}",
         )
 
@@ -1532,11 +1532,11 @@ async def admin_send_test_email(
 
     accepted, error = await send_email_async(
         to_email=target.email,
-        subject="ROVANTA email delivery test",
-        headline="ROVANTA email test",
+        subject="MyRydeLink email delivery test",
+        headline="MyRydeLink email test",
         badge="Delivery Test",
         body_lines=[
-            f"Hi {target.full_name}, this is a test of ROVANTA's production email delivery.",
+            f"Hi {target.full_name}, this is a test of MyRydeLink's production email delivery.",
             "No action is required.",
         ],
         delivery_kind="admin_test",
@@ -1719,8 +1719,8 @@ async def admin_send_test_otp(
     if payload.channel == "email":
         accepted, error = await send_email_async(
             to_email=destination,
-            subject="ROVANTA test OTP code",
-            headline="ROVANTA OTP delivery test",
+            subject="MyRydeLink test OTP code",
+            headline="MyRydeLink OTP delivery test",
             badge="Admin OTP Test",
             body_lines=[
                 f"Hi {admin.full_name}, use the 6-digit test code below to confirm end-to-end OTP delivery.",
@@ -1734,7 +1734,7 @@ async def admin_send_test_otp(
     else:
         accepted, error = await send_sms_async(
             destination,
-            f"ROVANTA admin test OTP: {code}. Expires in 10 minutes. Never share this code.",
+            f"MyRydeLink admin test OTP: {code}. Expires in 10 minutes. Never share this code.",
             purpose="admin_test",
             otp_ref=f"admin:{admin.id}",
         )

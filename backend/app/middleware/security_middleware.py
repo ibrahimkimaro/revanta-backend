@@ -163,7 +163,7 @@ class SecurityDefenseMiddleware(BaseHTTPMiddleware):
                 resp = JSONResponse(
                     status_code=403,
                     content={
-                        "detail": "Request blocked by ROVANTA Web Application Firewall (security policy violation)."
+                        "detail": "Request blocked by MyRydeLink Web Application Firewall (security policy violation)."
                     },
                 )
                 self._attach_headers(resp, path)

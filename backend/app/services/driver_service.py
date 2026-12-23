@@ -314,10 +314,10 @@ async def push_driver_notification(
             to_email=email_to,
             subject=title,
             headline=title,
-            badge=email_badge or "ROVANTA Pro Driver",
+            badge=email_badge or "MyRydeLink Pro Driver",
             body_lines=[body],
             details=email_details,
-            cta_label=cta_label or "Open ROVANTA",
+            cta_label=cta_label or "Open MyRydeLink",
             cta_url=f"{settings.frontend_base_url}{link}",
         )
 

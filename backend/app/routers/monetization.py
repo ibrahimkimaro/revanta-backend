@@ -244,7 +244,7 @@ async def my_monetization_overview(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    """Complete Owner / Pro Driver financial hub: Debt owed to ROVANTA, commission history, settlements, plans & invoices."""
+    """Complete Owner / Pro Driver financial hub: Debt owed to MyRydeLink, commission history, settlements, plans & invoices."""
     await ensure_default_monetization_data(db)
     fin = await compute_user_financial_summary(db, current_user.id)
     collection_info = await get_rovanta_collection_info(db)
@@ -432,7 +432,7 @@ async def checkout_subscription(
             user_id=current_user.id,
             kind="subscription_pending",
             title=f"Subscription Invoice {inv.invoice_number} Submitted",
-            body=f"Your {plan.name} ({payload.billing_cycle}) payment of TZS {price:,} is awaiting ROVANTA verification.",
+            body=f"Your {plan.name} ({payload.billing_cycle}) payment of TZS {price:,} is awaiting MyRydeLink verification.",
             link="/owner?tab=plans" if current_user.account_type == "business" else "/driver?tab=earnings",
         )
     )
@@ -473,7 +473,7 @@ async def submit_commission_settlement(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    """Owner or Pro Driver submits a payment to clear their ROVANTA commission debt."""
+    """Owner or Pro Driver submits a payment to clear their MyRydeLink commission debt."""
     fin = await compute_user_financial_summary(db, current_user.id)
     if fin["outstanding_debt_tzs"] <= 0:
         raise HTTPException(status_code=400, detail="You currently have TZS 0 outstanding commission balance.")
@@ -925,7 +925,7 @@ async def admin_verify_commission_settlement(
                 user_id=s.user_id,
                 kind="settlement_confirmed",
                 title=f"Commission Payment Confirmed · {s.settlement_ref}",
-                body=f"Your TZS {s.amount_tzs:,} commission payment has been confirmed and credited to your ROVANTA balance.",
+                body=f"Your TZS {s.amount_tzs:,} commission payment has been confirmed and credited to your MyRydeLink balance.",
                 link="/owner?tab=plans" if s.role_scope == "owner" else "/driver?tab=earnings",
             )
         )

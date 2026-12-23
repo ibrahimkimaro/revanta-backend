@@ -1,4 +1,4 @@
-"""ROVANTA AI Assistant Router — Direct Multi-Provider Chat, Live Monitoring, Benchmarking & Admin Configuration."""
+"""MyRydeLink AI Assistant Router — Direct Multi-Provider Chat, Live Monitoring, Benchmarking & Admin Configuration."""
 
 from __future__ import annotations
 
@@ -130,7 +130,7 @@ class AdminAiConfigUpdate(BaseModel):
 
 class AdminBenchmarkRequest(BaseModel):
     model: str = Field(min_length=1, max_length=120)
-    prompt: str = Field(default="Introduce ROVANTA Tanzania in one concise sentence.", max_length=400)
+    prompt: str = Field(default="Introduce MyRydeLink Tanzania in one concise sentence.", max_length=400)
     endpoint: str | None = None
 
 
@@ -221,7 +221,7 @@ async def ai_chat(
     current_user: User | None = Depends(_optional_current_user),
 ):
     """
-    Direct, intelligent ROVANTA AI assistant endpoint.
+    Direct, intelligent MyRydeLink AI assistant endpoint.
     Works for both signed-in users (with strictly scoped personal context) and public visitors.
     """
     cfg = await load_ai_config(db)
@@ -298,7 +298,7 @@ async def set_ai_sensitive_consent(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    """Grant or revoke ROVANTA AI permission to read the user's sensitive account details."""
+    """Grant or revoke MyRydeLink AI permission to read the user's sensitive account details."""
     prefs = dict(current_user.preferences or {})
     prefs["ai_sensitive_access"] = bool(payload.granted)
     current_user.preferences = prefs
@@ -479,7 +479,7 @@ async def admin_update_ai_config(
         action="AI_CONFIG_UPDATED",
         entity_type="platform_setting",
         entity_id="ai_config",
-        summary=f"Updated ROVANTA AI provider configuration (active: {saved.get('provider')})",
+        summary=f"Updated MyRydeLink AI provider configuration (active: {saved.get('provider')})",
         meta={"provider": saved.get("provider")},
     )
     await db.commit()
@@ -541,8 +541,8 @@ async def admin_test_ai(
 ):
     result = await generate_rovanta_reply(
         db=db,
-        system_prompt="You are ROVANTA AI. Reply concisely in one short sentence.",
-        user_message="Confirm you are online for ROVANTA Tanzania.",
+        system_prompt="You are MyRydeLink AI. Reply concisely in one short sentence.",
+        user_message="Confirm you are online for MyRydeLink Tanzania.",
         max_tokens=80,
         strict_provider=True,
         enable_tools=False,

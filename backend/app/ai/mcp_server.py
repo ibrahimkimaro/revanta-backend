@@ -1,7 +1,7 @@
 """
-ROVANTA MCP (Model Context Protocol) JSON-RPC Server.
+MyRydeLink MCP (Model Context Protocol) JSON-RPC Server.
 
-Exposes ROVANTA's read-only database & A2UI catalog tools over stdio for external MCP clients
+Exposes MyRydeLink's read-only database & A2UI catalog tools over stdio for external MCP clients
 while the web backend executes the exact same tool registry in-process for low latency.
 Run with: python -m app.ai.mcp_server
 """

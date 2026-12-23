@@ -147,7 +147,7 @@ async def _ensure_driver_seed_data(db: AsyncSession, demo_pw: str, today: date) 
                 verification_history=[
                     {
                         "status": d["status"],
-                        "actor": "ROVANTA Compliance Officer" if d["status"] == "APPROVED" else d["full_name"],
+                        "actor": "MyRydeLink Compliance Officer" if d["status"] == "APPROVED" else d["full_name"],
                         "notes": "Verified NIDA/Passport & LATRA/NIT Driving Licence" if d["status"] == "APPROVED" else "Application submitted for review",
                         "at": now.isoformat(),
                     }
@@ -231,12 +231,12 @@ async def seed_demo_data(db: AsyncSession) -> None:
                 id=admin_id,
                 email="admin@rovanta.tz",
                 username="rovanta_admin",
-                full_name="ROVANTA Super Admin",
+                full_name="MyRydeLink Super Admin",
                 password_hash=demo_pw,
                 phone="+255 754 000 100",
                 account_type="admin",
                 verification_status="VERIFIED",
-                business_name="ROVANTA Governance HQ",
+                business_name="MyRydeLink Governance HQ",
                 city="Dar es Salaam",
                 preferred_language="en",
                 is_admin=True,

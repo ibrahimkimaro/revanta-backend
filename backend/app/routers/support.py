@@ -751,12 +751,12 @@ async def start_live_support_session(
     if not target:
         raise HTTPException(
             status_code=404,
-            detail="No ROVANTA account was found for that email address. Check the email or contact support via WhatsApp.",
+            detail="No MyRydeLink account was found for that email address. Check the email or contact support via WhatsApp.",
         )
     if target.account_verified:
         raise HTTPException(
             status_code=400,
-            detail="This account is already verified. Please sign in or use ROVANTA AI for help.",
+            detail="This account is already verified. Please sign in or use MyRydeLink AI for help.",
         )
 
     agent = await _resolve_live_support_agent(db, target)

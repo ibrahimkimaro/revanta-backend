@@ -99,6 +99,9 @@ class Vehicle(Base):
     owner_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
     )
+    business_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("businesses.id", ondelete="SET NULL"), index=True
+    )
     title: Mapped[str] = mapped_column(String(180), nullable=False)
     make: Mapped[str] = mapped_column(String(60), nullable=False)
     model: Mapped[str] = mapped_column(String(80), nullable=False)
@@ -111,8 +114,17 @@ class Vehicle(Base):
     city: Mapped[str] = mapped_column(String(80), default="Dar es Salaam", nullable=False)
     operating_zone: Mapped[str] = mapped_column(String(60), default="Upcountry Paved Roads", nullable=False)
     cross_border_allowed: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    travel_scope: Mapped[str] = mapped_column(String(30), default="ALL_TANZANIA", nullable=False)
+    allowed_regions: Mapped[list] = mapped_column(JSONB, default=list, nullable=False)
+    excluded_regions: Mapped[list] = mapped_column(JSONB, default=list, nullable=False)
     rental_mode: Mapped[str] = mapped_column(String(30), default="both", nullable=False)
+    pricing_modes: Mapped[list] = mapped_column(JSONB, default=lambda: ["daily"], nullable=False)
     daily_rate_tzs: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    hourly_rate_tzs: Mapped[int | None] = mapped_column(BigInteger)
+    min_hours: Mapped[int] = mapped_column(Integer, default=2, nullable=False)
+    per_km_rate_tzs: Mapped[int | None] = mapped_column(BigInteger)
+    base_trip_fee_tzs: Mapped[int] = mapped_column(BigInteger, default=0, nullable=False)
+    use_cases: Mapped[list] = mapped_column(JSONB, default=list, nullable=False)
     weekly_rate_tzs: Mapped[int | None] = mapped_column(BigInteger)
     monthly_rate_tzs: Mapped[int | None] = mapped_column(BigInteger)
     deposit_tzs: Mapped[int] = mapped_column(BigInteger, default=300000, nullable=False)
@@ -179,6 +191,13 @@ class Booking(Base):
     owner_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
     )
+    business_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("businesses.id", ondelete="SET NULL"), index=True
+    )
+    channel: Mapped[str] = mapped_column(String(30), default="marketplace", nullable=False)
+    pricing_mode: Mapped[str] = mapped_column(String(20), default="daily", nullable=False)
+    estimated_hours: Mapped[int | None] = mapped_column(Integer)
+    estimated_km: Mapped[float | None] = mapped_column(Float)
     start_date: Mapped[date] = mapped_column(Date, nullable=False)
     end_date: Mapped[date] = mapped_column(Date, nullable=False)
     pickup_city: Mapped[str] = mapped_column(String(80), nullable=False)
@@ -459,7 +478,7 @@ class DigitalReceipt(Base):
     confirmed_by_name: Mapped[str] = mapped_column(String(160), nullable=False)
     statement: Mapped[str] = mapped_column(
         String(240),
-        default="Payment received and confirmed by the vehicle owner through ROVANTA.",
+        default="Payment received and confirmed by the vehicle owner through MyRydeLink.",
         nullable=False,
     )
     receipt_pdf_key: Mapped[str | None] = mapped_column(String(500))
@@ -509,6 +528,9 @@ class DriverProfile(Base):
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     user_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), unique=True, nullable=False
+    )
+    business_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("businesses.id", ondelete="SET NULL"), index=True
     )
     application_status: Mapped[str] = mapped_column(String(40), default="DRAFT", nullable=False)
     display_name: Mapped[str] = mapped_column(String(160), nullable=False)
@@ -972,7 +994,7 @@ class FinancialLedgerEntry(Base):
     entry_type: Mapped[str] = mapped_column(String(40), nullable=False)
     # vehicle_rental | driver_service | subscription | settlement
     service_type: Mapped[str] = mapped_column(String(40), nullable=False)
-    # DEBIT_USER (provider owes ROVANTA) | CREDIT_USER (provider paid ROVANTA / reversal) | PLATFORM_REVENUE
+    # DEBIT_USER (provider owes MyRydeLink) | CREDIT_USER (provider paid MyRydeLink / reversal) | PLATFORM_REVENUE
     direction: Mapped[str] = mapped_column(String(30), nullable=False)
 
     user_id: Mapped[uuid.UUID] = mapped_column(
@@ -1092,7 +1114,7 @@ class SubscriptionInvoice(Base):
 
 
 class CommissionSettlement(Base):
-    """Owner / Pro Driver payment submitted to clear their ROVANTA commission debt balance."""
+    """Owner / Pro Driver payment submitted to clear their MyRydeLink commission debt balance."""
 
     __tablename__ = "commission_settlements"
 
@@ -1116,3 +1138,131 @@ class CommissionSettlement(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
     user: Mapped["User"] = relationship("User", foreign_keys=[user_id])
+
+
+class Business(Base):
+    """Multi-tenant business entity (Fleet Operator, Tour Company, Logistics/Moving Provider)."""
+
+    __tablename__ = "businesses"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    slug: Mapped[str] = mapped_column(String(100), unique=True, nullable=False, index=True)
+    owner_user_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    name: Mapped[str] = mapped_column(String(200), nullable=False)
+    category: Mapped[str] = mapped_column(String(60), default="vehicle_rental", nullable=False)
+    logo_url: Mapped[str | None] = mapped_column(String(500))
+    description: Mapped[str | None] = mapped_column(Text)
+    contact_email: Mapped[str | None] = mapped_column(String(255))
+    contact_phone: Mapped[str | None] = mapped_column(String(32))
+    whatsapp_number: Mapped[str | None] = mapped_column(String(32))
+    city: Mapped[str] = mapped_column(String(80), default="Dar es Salaam", nullable=False)
+    operating_locations: Mapped[list] = mapped_column(JSONB, default=list, nullable=False)
+    marketplace_enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    payment_model: Mapped[str] = mapped_column(String(30), default="agency", nullable=False)
+    commission_rate_bps: Mapped[int | None] = mapped_column(Integer)
+    verification_status: Mapped[str] = mapped_column(String(30), default="UNVERIFIED", nullable=False)
+    default_policies: Mapped[dict] = mapped_column(JSONB, default=dict, nullable=False)
+    website_config: Mapped[dict] = mapped_column(JSONB, default=dict, nullable=False)
+    custom_domain: Mapped[str | None] = mapped_column(String(255), unique=True, index=True)
+    domain_verified: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
+
+    members: Mapped[list["BusinessMember"]] = relationship(
+        "BusinessMember", back_populates="business", cascade="all, delete-orphan"
+    )
+
+
+class BusinessMember(Base):
+    """Tenant staff membership and role-based access control (RBAC) for a Business."""
+
+    __tablename__ = "business_members"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    business_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("businesses.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    role: Mapped[str] = mapped_column(String(30), default="STAFF", nullable=False)
+    permissions: Mapped[list] = mapped_column(JSONB, default=list, nullable=False)
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    invited_by_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL")
+    )
+    joined_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+    business: Mapped["Business"] = relationship("Business", back_populates="members")
+    user: Mapped["User"] = relationship("User", foreign_keys=[user_id])
+
+
+class VehicleBlockedDate(Base):
+    """Owner/business maintenance or private unavailability window for a vehicle."""
+
+    __tablename__ = "vehicle_blocked_dates"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    vehicle_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("vehicles.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    business_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("businesses.id", ondelete="SET NULL"), index=True
+    )
+    start_date: Mapped[date] = mapped_column(Date, nullable=False)
+    end_date: Mapped[date] = mapped_column(Date, nullable=False)
+    reason: Mapped[str] = mapped_column(String(200), default="Unavailable / Maintenance", nullable=False)
+    created_by_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL")
+    )
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class BookingHold(Base):
+    """Short-lived temporary reservation lock (e.g. 15 min) preventing concurrent double bookings."""
+
+    __tablename__ = "booking_holds"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    vehicle_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("vehicles.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    business_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("businesses.id", ondelete="SET NULL"), index=True
+    )
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    start_date: Mapped[date] = mapped_column(Date, nullable=False)
+    end_date: Mapped[date] = mapped_column(Date, nullable=False)
+    channel: Mapped[str] = mapped_column(String(30), default="marketplace", nullable=False)
+    status: Mapped[str] = mapped_column(String(20), default="ACTIVE", nullable=False)  # ACTIVE | CONVERTED | EXPIRED | RELEASED
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class BusinessApiKey(Base):
+    """Scoped partner/business API key (SHA-256 hashed at rest; raw secret shown once on creation)."""
+
+    __tablename__ = "business_api_keys"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    business_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("businesses.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    name: Mapped[str] = mapped_column(String(120), nullable=False)
+    key_prefix: Mapped[str] = mapped_column(String(24), nullable=False, index=True)
+    key_hash: Mapped[str] = mapped_column(String(64), nullable=False, unique=True, index=True)
+    scopes: Mapped[list] = mapped_column(JSONB, default=lambda: ["vehicles:read", "availability:read", "bookings:write"], nullable=False)
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    last_used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    created_by_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL")
+    )
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())

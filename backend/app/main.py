@@ -18,6 +18,7 @@ from app.routers import (
     ai,
     auth,
     bookings,
+    businesses,
     chat,
     driver_bookings,
     drivers,
@@ -34,6 +35,7 @@ from app.routers import (
 from app.seed import seed_demo_data
 from app.services.monetization_service import ensure_default_monetization_data
 from app.services.storage_service import StorageError, StoragePurpose, storage_service
+from app.services.tenant_service import backfill_legacy_owner_businesses
 
 logger = logging.getLogger(__name__)
 
@@ -168,6 +170,26 @@ async def lifespan(_app: FastAPI):
             "ALTER TABLE vehicles ADD COLUMN IF NOT EXISTS default_late_fee_tzs BIGINT NOT NULL DEFAULT 50000",
             "ALTER TABLE vehicles ADD COLUMN IF NOT EXISTS mileage_limit_km_per_day INT NOT NULL DEFAULT 250",
             "ALTER TABLE vehicles ADD COLUMN IF NOT EXISTS cancellation_policy VARCHAR(160) NOT NULL DEFAULT 'Free cancellation up to 24 hours before pickup'",
+            "ALTER TABLE vehicles ADD COLUMN IF NOT EXISTS travel_scope VARCHAR(30) NOT NULL DEFAULT 'ALL_TANZANIA'",
+            "ALTER TABLE vehicles ADD COLUMN IF NOT EXISTS allowed_regions JSONB NOT NULL DEFAULT '[]'::jsonb",
+            "ALTER TABLE vehicles ADD COLUMN IF NOT EXISTS excluded_regions JSONB NOT NULL DEFAULT '[]'::jsonb",
+            "ALTER TABLE vehicles ADD COLUMN IF NOT EXISTS pricing_modes JSONB NOT NULL DEFAULT '[\"daily\"]'::jsonb",
+            "ALTER TABLE vehicles ADD COLUMN IF NOT EXISTS hourly_rate_tzs BIGINT",
+            "ALTER TABLE vehicles ADD COLUMN IF NOT EXISTS min_hours INT NOT NULL DEFAULT 2",
+            "ALTER TABLE vehicles ADD COLUMN IF NOT EXISTS per_km_rate_tzs BIGINT",
+            "ALTER TABLE vehicles ADD COLUMN IF NOT EXISTS base_trip_fee_tzs BIGINT NOT NULL DEFAULT 0",
+            "ALTER TABLE vehicles ADD COLUMN IF NOT EXISTS use_cases JSONB NOT NULL DEFAULT '[]'::jsonb",
+            "ALTER TABLE vehicles ADD COLUMN IF NOT EXISTS business_id UUID",
+            "CREATE INDEX IF NOT EXISTS ix_vehicles_business_id ON vehicles(business_id)",
+            "ALTER TABLE bookings ADD COLUMN IF NOT EXISTS business_id UUID",
+            "CREATE INDEX IF NOT EXISTS ix_bookings_business_id ON bookings(business_id)",
+            "ALTER TABLE bookings ADD COLUMN IF NOT EXISTS channel VARCHAR(30) NOT NULL DEFAULT 'marketplace'",
+            "ALTER TABLE bookings ADD COLUMN IF NOT EXISTS pricing_mode VARCHAR(20) NOT NULL DEFAULT 'daily'",
+            "ALTER TABLE bookings ADD COLUMN IF NOT EXISTS estimated_hours INT",
+            "ALTER TABLE bookings ADD COLUMN IF NOT EXISTS estimated_km DOUBLE PRECISION",
+            "ALTER TABLE driver_profiles ADD COLUMN IF NOT EXISTS business_id UUID",
+            "CREATE INDEX IF NOT EXISTS ix_driver_profiles_business_id ON driver_profiles(business_id)",
+            "CREATE UNIQUE INDEX IF NOT EXISTS uq_business_members_biz_user ON business_members(business_id, user_id)",
             "ALTER TABLE notifications ADD COLUMN IF NOT EXISTS title VARCHAR(200)",
             "ALTER TABLE notifications ADD COLUMN IF NOT EXISTS body TEXT",
             "ALTER TABLE notifications ADD COLUMN IF NOT EXISTS booking_id UUID",
@@ -369,11 +391,12 @@ async def lifespan(_app: FastAPI):
         await seed_demo_data(db)
         await governance.ensure_default_legal_docs(db)
         await ensure_default_monetization_data(db)
+        await backfill_legacy_owner_businesses(db)
     yield
 
 
 app = FastAPI(
-    title="ROVANTA Mobility API",
+    title="MyRydeLink Mobility API",
     version="1.2.0",
     description="Tanzania Vehicle Rental Marketplace & Fleet SaaS API (OWASP Hardened)",
     lifespan=lifespan,
@@ -404,6 +427,7 @@ app.add_middleware(
 app.include_router(admin.router)
 app.include_router(ai.router)
 app.include_router(auth.router)
+app.include_router(businesses.router)
 app.include_router(vehicles.router)
 app.include_router(bookings.router)
 app.include_router(drivers.router)
